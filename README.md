@@ -42,6 +42,26 @@ natively on Mac and Linux.
 > 加密口令规则调整。同步功能说明见 [跨设备同步文档](docs/user/SYNC.md)。原项目源地址：
 > <https://github.com/adramelech/MyXterm>。
 
+## 下载本仓库的安装包 / Download this derivative
+
+本仓库的衍生版本安装包发布在 [GitHub Releases v2.0.0](https://github.com/SLong975/MyXterm/releases/tag/v2.0.0)。
+The installers built from this derivative are published as GitHub Release assets:
+
+| 平台 / Platform | 安装包 / Installer | 说明 / Notes |
+|---|---|---|
+| macOS Apple Silicon（arm64） | [MyXterm-2.0.0-macos-arm64-unsigned.dmg](https://github.com/SLong975/MyXterm/releases/download/v2.0.0/MyXterm-2.0.0-macos-arm64-unsigned.dmg) | 26 MB；包含跨设备同步与中英文界面 / includes cross-device sync and English/Chinese UI |
+| Windows x64 | [MyXterm-2.0.0-windows-x64-unsigned.msi](https://github.com/SLong975/MyXterm/releases/download/v2.0.0/MyXterm-2.0.0-windows-x64-unsigned.msi) | 25 MB；包含跨设备同步与中英文界面 / includes cross-device sync and English/Chinese UI |
+
+校验文件 / Checksums：[SHA256SUMS.txt](https://github.com/SLong975/MyXterm/releases/download/v2.0.0/SHA256SUMS.txt)
+
+- **macOS**：仅提供 Apple Silicon（arm64）版本，使用 ad-hoc 签名，未经过 Developer ID 签名或 Apple 公证。若 Gatekeeper
+  阻止打开，请在“系统设置 → 隐私与安全性”中选择“仍要打开”。先核对 `shasum -a 256` 与校验文件一致。
+- **Windows**：仅提供 x64 MSI，尚未进行 Authenticode 数字签名，SmartScreen 可能提示未知发布者。请核对
+  `certutil -hashfile <文件名> SHA256` 或 PowerShell `Get-FileHash <文件名> -Algorithm SHA256` 与校验文件一致，
+  确认后再选择继续安装。
+- 两个安装包均为 **unsigned 未签名预览包**，请只从本仓库的 Releases 页面下载并核对 SHA-256。下文 `Install` 一节
+  中的 Homebrew、Scoop、Chocolatey、Microsoft Store 等命令指向**原作者上游项目**，不是本衍生版本的下载地址。
+
 ## Install
 
 The latest stable release is **[v0.1.5](https://github.com/adramelech/MyXterm/releases/tag/v0.1.5)**. Packages for
