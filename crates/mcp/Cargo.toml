@@ -1,0 +1,29 @@
+[package]
+name = "myxterm-mcp"
+version = "0.1.0"
+publish = false
+description = "MyXterm AI agents (MCP-001): MCP JSON-RPC over stdio, the v1 tool schemas, the bridge-to-app IPC frames and handshake, endpoint naming and the stdio bridge"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+myxterm-agent-policy = { path = "../agent-policy" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The Windows handshake (design 5.3): HMAC-SHA-256 with the MAC's own constant-time check. Both already in the graph.
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
+myxterm-local-endpoint = { path = "../local-endpoint" }
+getrandom = "0.3"
+zeroize = "1.7"
+
+[target.'cfg(windows)'.dependencies]
+# The Windows named pipe (design 5.2).
+myxterm-agent-pipe = { path = "../agent-pipe" }
+
+[dev-dependencies]
+# Its platform-neutral write verdict, in the bridge's tests on every OS.
+myxterm-agent-pipe = { path = "../agent-pipe" }
+tempfile = "3"

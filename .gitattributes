@@ -1,0 +1,8 @@
+# LF in the working tree on every OS, Windows checkouts included: generated files (docs/PROJECT_STATUS.md, checked by
+# `cargo xtask status --check`), fixtures and snapshots are compared byte for byte.
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+# GitHub's language bar (Linguist): the website is documentation and marketing pages (hand-written English HTML plus
+# six generated translations of every page), not application code. Counted as code, its HTML outweighed the Rust.
+website/** linguist-documentation

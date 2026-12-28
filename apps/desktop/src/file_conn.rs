@@ -1,0 +1,1635 @@
+//! One SFTP connection's model (FTP_COMMANDER_R1 M2): the engine handle, its state, and the transfer queue, history
+//! and conflict questions. The Files dock and any Commander tab on the same SSH connection observe this one entity,
+//! so there is one engine, one queue and one conflict policy per host: a question answered in one view is gone from
+//! the other, and both show the same transfers.
+//!
+//! Listings, errors and counts are requested by the views with their own generation numbers (handed out here, so
+//! they never collide) and come back as [`ConnEvent`]s; each view keeps only its own.
+
+use crate::connect::SshTarget;
+use crate::edit_copy::{EditAsk, EditState, EditTable, Origin};
+use futures::StreamExt;
+use gpui::{Context, EventEmitter, Task};
+use myxterm_files::{
+    Channels, ConflictChoice, EditAnswer, Event, ExistingFolder, FileEntry, Files, MAX_EDIT_BYTES,
+    Mode, Remote, SourceAfter, Verified,
+};
+use myxterm_l10n::tr;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+/// Finished/failed transfers kept for the strip (bounded: ENGINEERING_RULES §4).
+pub(crate) const HISTORY_CAP: usize = 50;
+/// Open "replace in place?" questions kept at most (more are reported in the strip only).
+pub(crate) const IN_PLACE_CAP: usize = 20;
+
+/// The "replace in place?" questions, oldest first; only the oldest is shown, and only it can be answered.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct InPlaceQueue {
+    asks: Vec<InPlaceAsk>,
+}
+
+impl InPlaceQueue {
+    /// Adds a question (one per transfer; beyond [`IN_PLACE_CAP`] the strip's "not replaced" line is all there is).
+    pub(crate) fn push(&mut self, ask: InPlaceAsk) {
+        if self.asks.len() < IN_PLACE_CAP && !self.asks.iter().any(|a| a.id == ask.id) {
+            self.asks.push(ask);
+        }
+    }
+
+    /// The question on screen.
+    pub(crate) fn shown(&self) -> Option<&InPlaceAsk> {
+        self.asks.first()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.asks.len()
+    }
+
+    /// Removes and returns the shown question if it is `id`'s; anything else (an old or repeated click) is ignored.
+    pub(crate) fn take_shown(&mut self, id: u64) -> Option<InPlaceAsk> {
+        (self.asks.first()?.id == id).then(|| self.asks.remove(0))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.asks.clear();
+    }
+}
+
+/// An upload that would replace a file in place (SCP has no temporary file): waits for an explicit answer. Never
+/// answered automatically, never remembered.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InPlaceAsk {
+    /// The transfer the question is about: answers name it, never a list position (review R1 M1).
+    pub id: u64,
+    pub name: String,
+    /// The remote file that would be overwritten.
+    pub target: String,
+    pub reason: String,
+    pub local: PathBuf,
+    pub remote_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Conn {
+    Starting,
+    Waiting,
+    Ready,
+    Unavailable(String),
+    /// The server has no SFTP (switch, router, firewall): a calm state, not an error.
+    NoSftp(String),
+    /// No SFTP, but single-file transfers by typed path over SCP (SFTP-002). No browsing. The reason SFTP failed.
+    Scp(String),
+    /// Files can't run for this tab on this platform/setup at all (no reconnect offered).
+    Unsupported(String),
+}
+
+/// How the connection reaches its bound host: always through the terminal's own connection.
+#[derive(Clone)]
+pub(crate) enum Source {
+    /// The system ssh tab's control master.
+    System(Remote),
+    /// New channels on the built-in engine tab's connection (SSH-013).
+    Engine(std::sync::Arc<dyn Channels>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Transfer {
+    pub id: u64,
+    pub name: String,
+    pub upload: bool,
+    pub mode: Mode,
+    /// Upload: the remote folder; download: the local folder (views refresh it when the last transfer into it ends).
+    pub dir: String,
+    pub done: u64,
+    pub total: u64,
+    /// Transfers started together share a batch ("apply to all").
+    pub batch: u64,
+    /// A folder transfer: (files done, files seen so far).
+    pub folder: Option<(u64, u64)>,
+}
+
+/// A transfer waiting for the user's answer: its target already exists (XFER-102).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConflictCard {
+    pub id: u64,
+    pub name: String,
+    pub upload: bool,
+    pub target: String,
+    pub local: (u64, Option<u32>),
+    pub remote: (u64, Option<u32>),
+    /// The folder transfer the file belongs to ("apply to all" then covers the rest of that folder).
+    pub folder: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outcome {
+    /// Where it landed, and what was verified ("SHA-256 verified", "size verified"), plus a move's note.
+    Done(String, String),
+    /// A folder transfer: where it landed, the summary line, whether everything arrived.
+    Folder(String, String, bool),
+    Failed(String),
+    /// The target existed and was kept.
+    Skipped(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Finished {
+    pub name: String,
+    pub upload: bool,
+    pub outcome: Outcome,
+}
+
+/// What the strip says about a finished transfer's verification (XFER-002).
+pub(crate) fn check_label(v: &Verified) -> String {
+    // The reasons come from the engine and are shown as received (English); the words around them are translated.
+    match v {
+        Verified::Sha256(_) => tr!("SHA-256 verified").to_string(),
+        Verified::Size {
+            checksum_unavailable: Some(why),
+        } => tr!("size verified (no checksum: {why})", why = why),
+        Verified::Size { .. } => tr!("size verified").to_string(),
+        Verified::ByName {
+            sha256: Some(_), ..
+        } => tr!("SHA-256 verified (checked by name)").to_string(),
+        Verified::ByName { sha256: None, .. } => tr!("size verified (checked by name)").to_string(),
+        Verified::NotVerified { reason } => tr!("written, not verified: {reason}", reason = reason),
+    }
+}
+
+/// The verification label with a move's note after it.
+fn done_note(check: String, s: &SourceAfter) -> String {
+    match s {
+        SourceAfter::Kept => check,
+        SourceAfter::Removed => tr!("{check} · moved", check = check),
+        SourceAfter::KeptBecause(why) => {
+            tr!(
+                "{check} · copied, source kept ({why})",
+                check = check,
+                why = why
+            )
+        }
+    }
+}
+
+/// The transfer queue, history and questions of one connection. Plain state, unit-tested.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TransferModel {
+    pub active: Vec<Transfer>,
+    pub history: VecDeque<Finished>,
+    /// Questions about existing targets, oldest first.
+    pub conflicts: Vec<ConflictCard>,
+    /// "Apply to all in this batch" on the shown conflict card.
+    pub apply_all: bool,
+    next_batch: u64,
+}
+
+/// A transfer that ended (views refresh the folder it went into).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Ended {
+    pub id: u64,
+    pub upload: bool,
+    pub dir: String,
+    /// Nothing of this connection's queue goes into `dir` any more.
+    pub last_into_dir: bool,
+    pub ok: bool,
+    /// Why it did not arrive (failed, cancelled, a folder that is only partly there); `None` when it arrived or the
+    /// user chose to keep the existing file. A drag out to Finder answers the OS with it (SFTP-108).
+    pub error: Option<String>,
+    /// The user (or a closing view) cancelled it.
+    pub cancelled: bool,
+}
+
+impl TransferModel {
+    /// Records transfers just started as one batch: `items` are (id, name, size if known).
+    pub(crate) fn started(
+        &mut self,
+        items: Vec<(u64, String, u64)>,
+        upload: bool,
+        mode: Mode,
+        dir: String,
+    ) {
+        let batch = self.new_batch();
+        self.started_in(batch, items, upload, mode, dir);
+    }
+
+    /// A new batch number, for transfers recorded one by one with [`TransferModel::started_in`].
+    pub(crate) fn new_batch(&mut self) -> u64 {
+        self.next_batch += 1;
+        self.next_batch
+    }
+
+    /// Records transfers just started as part of `batch` (from [`TransferModel::new_batch`]).
+    pub(crate) fn started_in(
+        &mut self,
+        batch: u64,
+        items: Vec<(u64, String, u64)>,
+        upload: bool,
+        mode: Mode,
+        dir: String,
+    ) {
+        for (id, name, total) in items {
+            self.active.push(Transfer {
+                id,
+                name,
+                upload,
+                mode,
+                dir: dir.clone(),
+                done: 0,
+                total,
+                batch,
+                folder: None,
+            });
+        }
+    }
+
+    /// Applies an engine event. Returns the transfer that ended, if this event ended one.
+    pub(crate) fn on_event(&mut self, e: &Event) -> Option<Ended> {
+        match e {
+            Event::TransferProgress {
+                id, done, total, ..
+            } => {
+                if let Some(t) = self.active.iter_mut().find(|t| t.id == *id) {
+                    t.done = *done;
+                    t.total = *total;
+                }
+                None
+            }
+            Event::FolderProgress {
+                id,
+                files_done,
+                files_seen,
+                ..
+            } => {
+                if let Some(t) = self.active.iter_mut().find(|t| t.id == *id) {
+                    t.folder = Some((*files_done, *files_seen));
+                }
+                None
+            }
+            Event::TransferDone {
+                id,
+                local_or_remote,
+                verified,
+                source,
+                ..
+            } => self.end(
+                *id,
+                Outcome::Done(
+                    local_or_remote.clone(),
+                    done_note(check_label(verified), source),
+                ),
+            ),
+            Event::FolderDone {
+                id, at, summary, ..
+            } => self.end(
+                *id,
+                Outcome::Folder(at.clone(), summary.describe(), summary.complete()),
+            ),
+            Event::TransferFailed { id, message, .. } => {
+                self.end(*id, Outcome::Failed(message.clone()))
+            }
+            Event::TransferCancelled { id, .. } => self.end(*id, Outcome::Cancelled),
+            Event::TransferSkipped { id, reason, .. } => {
+                self.end(*id, Outcome::Skipped(reason.clone()))
+            }
+            // Nothing was written; the question is the connection's (it knows the local file).
+            Event::NeedsDirectWrite { id, target, .. } => self.end(
+                *id,
+                Outcome::Skipped(tr!(
+                    "{target} exists; not replaced unless you choose to",
+                    target = target
+                )),
+            ),
+            Event::Conflict {
+                id,
+                name,
+                upload,
+                target,
+                local_size,
+                local_mtime,
+                remote_size,
+                remote_mtime,
+                folder,
+            } => {
+                // Only for transfers started on this connection (bounded by `active`): a file of a folder transfer
+                // is known through its folder.
+                let known = self
+                    .active
+                    .iter()
+                    .any(|t| t.id == *id || Some(t.id) == *folder);
+                if known && !self.conflicts.iter().any(|c| c.id == *id) {
+                    if self.conflicts.is_empty() {
+                        self.apply_all = false;
+                    }
+                    self.conflicts.push(ConflictCard {
+                        id: *id,
+                        name: name.clone(),
+                        upload: *upload,
+                        target: target.clone(),
+                        local: (*local_size, *local_mtime),
+                        remote: (*remote_size, *remote_mtime),
+                        folder: *folder,
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends `id` with `outcome` (edit transfers end with their own events).
+    pub(crate) fn finish(&mut self, id: u64, outcome: Outcome) -> Option<Ended> {
+        self.end(id, outcome)
+    }
+
+    fn end(&mut self, id: u64, outcome: Outcome) -> Option<Ended> {
+        let pos = self.active.iter().position(|t| t.id == id)?;
+        let t = self.active.remove(pos);
+        // A folder's questions go with it.
+        self.conflicts
+            .retain(|c| c.id != id && c.folder != Some(id));
+        let ok = matches!(outcome, Outcome::Done(..) | Outcome::Folder(..));
+        let cancelled = outcome == Outcome::Cancelled;
+        let error = match &outcome {
+            Outcome::Failed(m) => Some(m.clone()),
+            Outcome::Folder(_, summary, false) => Some(summary.clone()),
+            Outcome::Done(..) | Outcome::Folder(..) | Outcome::Skipped(_) | Outcome::Cancelled => {
+                None
+            }
+        };
+        self.history.push_front(Finished {
+            name: t.name.clone(),
+            upload: t.upload,
+            outcome,
+        });
+        self.history.truncate(HISTORY_CAP);
+        let last_into_dir = !self
+            .active
+            .iter()
+            .any(|o| o.upload == t.upload && o.dir == t.dir);
+        Some(Ended {
+            id,
+            upload: t.upload,
+            dir: t.dir,
+            last_into_dir,
+            ok,
+            error,
+            cancelled,
+        })
+    }
+
+    /// The question for `id` was answered (here or in the other view): it disappears everywhere.
+    pub(crate) fn answered(&mut self, id: u64) {
+        self.conflicts.retain(|c| c.id != id);
+        self.apply_all = false;
+    }
+
+    /// Other transfers of `id`'s batch still waiting or running (what "apply to all" would cover). For a file of a
+    /// folder transfer, the rest of its folder counts as one more.
+    pub(crate) fn batch_rest(&self, card: &ConflictCard) -> usize {
+        let key = card.folder.unwrap_or(card.id);
+        let Some(batch) = self.active.iter().find(|t| t.id == key).map(|t| t.batch) else {
+            return 0;
+        };
+        let others = self
+            .active
+            .iter()
+            .filter(|t| t.batch == batch && t.id != key)
+            .count();
+        others + usize::from(card.folder.is_some())
+    }
+
+    /// The connection went away: everything still running failed, and nobody can answer the questions.
+    pub(crate) fn connection_lost(&mut self, why: &str) {
+        for t in std::mem::take(&mut self.active) {
+            self.history.push_front(Finished {
+                name: t.name,
+                upload: t.upload,
+                outcome: Outcome::Failed(why.to_string()),
+            });
+        }
+        self.history.truncate(HISTORY_CAP);
+        self.conflicts.clear();
+    }
+}
+
+/// What the connection tells the views. Listing-type events carry the requesting view's generation.
+#[derive(Debug, Clone)]
+pub(crate) enum ConnEvent {
+    /// The connection's state or engine changed (Ready, lost, reconnected). Views re-read [`FileConn::conn`].
+    State,
+    /// The server said its own host name (for OSC 7 matching).
+    RemoteHost(String),
+    /// Where the terminal on this connection is, read from the server's `/proc` (shells without OSC 7).
+    TermFolder(myxterm_files::TermFolder),
+    Listing {
+        generation: u64,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+    NotADirectory {
+        generation: u64,
+        path: String,
+        size: u64,
+    },
+    Counted {
+        generation: u64,
+        items: u64,
+        truncated: bool,
+    },
+    /// A file operation requested with `generation` failed (its fresh listing follows).
+    OperationFailed {
+        generation: u64,
+        message: String,
+    },
+    /// A transfer ended.
+    TransferEnded(Ended),
+    /// Something about a file being edited in a local editor that the views say in their notice line (the editor
+    /// didn't start, the file is already open …).
+    EditNotice(String),
+}
+
+/// A download a UI test asked for: `(remote, name, size)` items and the local folder.
+#[cfg(test)]
+pub(crate) type TestDownload = (Vec<(String, String, u64)>, PathBuf);
+
+pub(crate) struct FileConn {
+    source: Option<Source>,
+    /// `user@host:port` as the session names it.
+    pub label: String,
+    /// The bound session's environment (`prod`, `staging` …).
+    pub environment: Option<String>,
+    client: Option<Rc<Files>>,
+    pub conn: Conn,
+    /// SFTP was up at least once (a later loss keeps the dock open to show it: files_auto).
+    pub ever_ready: bool,
+    pub home: String,
+    pub transfers: TransferModel,
+    /// Verify transfers by SHA-256 too (off: size + mtime).
+    pub checksum: bool,
+    /// What `hostname` printed on the bound host.
+    pub remote_host: Option<String>,
+    next_generation: u64,
+    /// Generations of file operations in flight, oldest first (their failures name the requester).
+    ops: VecDeque<u64>,
+    /// Local file and remote folder of each running top-level upload (for an in-place question); removed when it
+    /// ends, so bounded by the engine's queue cap.
+    upload_sources: std::collections::HashMap<u64, (PathBuf, String)>,
+    /// Uploads waiting for "replace in place?" (SCP mode), oldest first.
+    pub in_place: InPlaceQueue,
+    /// Stopped by the user's Disconnect of the terminal (see [`FileConn::disconnect`]).
+    pub user_disconnected: bool,
+    /// Remote files open in a local editor (SFTP-006). Uploads go only through this connection (R1 M7). Dropped
+    /// with the connection: clean copies are deleted then, changed ones kept for the next start.
+    pub edits: EditTable,
+    /// A look at the copies is running (one at a time).
+    edit_look: bool,
+    /// The folder the dock's downloads go to, once the user chose one ("Download to…"); `None` = Downloads.
+    /// Remembered for this tab's connection only (in memory: a stale path never outlives the tab).
+    pub download_dir: Option<PathBuf>,
+    /// Changes whenever the engine is replaced or lost (connect, reconnect, disconnect, unavailable): a drag out
+    /// started before writes nothing after (SFTP-108, design §4.1).
+    epoch: u64,
+    /// Downloads requested, as (items, folder), with or without an engine (UI tests).
+    #[cfg(test)]
+    pub test_downloads: Vec<TestDownload>,
+    _task: Task<()>,
+}
+
+impl EventEmitter<ConnEvent> for FileConn {}
+
+impl FileConn {
+    /// The connection of `target`'s pane. Built-in-engine tabs pass their pane's `link` (SFTP opens on that
+    /// connection); system ssh tabs pass `None` and share the control master.
+    pub(crate) fn new(
+        target: &SshTarget,
+        link: Option<myxterm_sshterm::EngineLink>,
+        environment: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> FileConn {
+        let source = if target.is_builtin() {
+            link.map(|l| Source::Engine(std::sync::Arc::new(l)))
+        } else {
+            target.files_remote().map(Source::System)
+        };
+        let mut c = FileConn {
+            source,
+            label: target.label(),
+            environment,
+            client: None,
+            conn: Conn::Starting,
+            ever_ready: false,
+            home: String::new(),
+            transfers: TransferModel::default(),
+            checksum: true, // B1: SHA-256 by default; "size verified" where the server can't run it
+            remote_host: None,
+            next_generation: 0,
+            ops: VecDeque::new(),
+            upload_sources: std::collections::HashMap::new(),
+            in_place: InPlaceQueue::default(),
+            user_disconnected: false,
+            edits: EditTable::default(),
+            edit_look: false,
+            download_dir: None,
+            epoch: 0,
+            #[cfg(test)]
+            test_downloads: Vec::new(),
+            _task: Task::ready(()),
+        };
+        c.connect(cx);
+        c
+    }
+
+    /// A connection in state `conn` with no engine behind it, its copies under `root` (UI tests).
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        label: &str,
+        environment: Option<String>,
+        conn: Conn,
+        root: PathBuf,
+    ) -> FileConn {
+        FileConn {
+            source: None,
+            label: label.into(),
+            environment,
+            client: None,
+            ever_ready: conn == Conn::Ready,
+            conn,
+            home: "/".into(),
+            transfers: TransferModel::default(),
+            checksum: true,
+            remote_host: None,
+            next_generation: 0,
+            ops: VecDeque::new(),
+            upload_sources: std::collections::HashMap::new(),
+            in_place: InPlaceQueue::default(),
+            user_disconnected: false,
+            edits: EditTable::with_root(root),
+            edit_look: false,
+            download_dir: None,
+            epoch: 0,
+            test_downloads: Vec::new(),
+            _task: Task::ready(()),
+        }
+    }
+
+    /// The pane's built-in-engine connection was replaced (reconnect): SFTP moves to the new one.
+    pub(crate) fn rebind(&mut self, link: myxterm_sshterm::EngineLink, cx: &mut Context<Self>) {
+        self.source = Some(Source::Engine(std::sync::Arc::new(link)));
+        self.connect(cx);
+    }
+
+    /// The terminal this connection rides on was disconnected by the user: transfers in flight are cancelled (the
+    /// engine is dropped, which stops them and removes their partial files) and Files says why. A reconnect of the
+    /// terminal rebinds it ([`FileConn::rebind`]); Files' own Reconnect starts it again.
+    pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        let why = tr!("the terminal was disconnected");
+        self.transfers.connection_lost(why);
+        self.edits_connection_lost(why);
+        self.client = None;
+        self.ops.clear();
+        self.in_place.clear();
+        self.upload_sources.clear();
+        self._task = Task::ready(());
+        self.conn = Conn::Unavailable(
+            tr!("Disconnected: reconnect the terminal to use Files again.").into(),
+        );
+        self.user_disconnected = true;
+        cx.emit(ConnEvent::State);
+    }
+
+    /// File operations (delete, move, chmod, new folder …) sent and not yet answered: a Disconnect stops them
+    /// part-way.
+    pub(crate) fn ops_in_flight(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(crate) fn can_reconnect(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(crate) fn is_prod(&self) -> bool {
+        self.environment
+            .as_deref()
+            .is_some_and(myxterm_sessions::is_prod_env)
+    }
+
+    /// The pane's saved session has another environment now (BUG-072): the Files dock and any Commander on this
+    /// connection re-read it, so their PROD confirmations follow the session as it is.
+    pub(crate) fn set_environment(&mut self, environment: Option<String>, cx: &mut Context<Self>) {
+        if self.environment != environment {
+            self.environment = environment;
+            cx.emit(ConnEvent::State);
+            cx.notify();
+        }
+    }
+
+    /// Which engine instance this is (see the field); compared by a drag out's binding.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The engine was lost (tests: a reconnect without an engine).
+    #[cfg(test)]
+    pub(crate) fn bump_epoch_for_test(&mut self) {
+        self.epoch += 1;
+    }
+
+    /// The engine, for views to send requests (listings, operations) with their own generations.
+    pub(crate) fn files(&self) -> Option<&Files> {
+        self.client
+            .as_deref()
+            .filter(|_| matches!(self.conn, Conn::Ready | Conn::Scp(_)))
+    }
+
+    /// A generation number for a request; unique across all views of this connection.
+    pub(crate) fn generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+
+    /// Starts (or restarts, after a disconnect) the engine for the bound host. The old engine, if any, is dropped,
+    /// which stops its thread, transfers and `ssh` child.
+    pub(crate) fn connect(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        self.user_disconnected = false;
+        self.transfers.connection_lost(tr!("the connection ended"));
+        self.edits_connection_lost(tr!("the connection ended"));
+        self.client = None;
+        self.ops.clear();
+        let Some(source) = self.source.clone() else {
+            // Windows OpenSSH has no ControlMaster, so a system ssh tab has no connection to share.
+            self.conn = Conn::Unsupported(if cfg!(windows) {
+                tr!("On Windows, Files share the connection of built-in-engine tabs: tick \"Built-in SSH engine\" in this session's Advanced SSH settings. The terminal works as usual.").into()
+            } else {
+                tr!("There's no private control-socket directory, so Files can't share the terminal's sign-in. The terminal works as usual.")
+                    .into()
+            });
+            cx.emit(ConnEvent::State);
+            return;
+        };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Event>();
+        let notify = move |e| {
+            let _ = tx.unbounded_send(e);
+        };
+        let client = match source {
+            Source::System(remote) => Files::start(remote, notify),
+            Source::Engine(channels) => Files::start_on(channels, self.label.clone(), notify),
+        };
+        client.set_checksum(self.checksum);
+        self.client = Some(Rc::new(client));
+        self.in_place.clear();
+        self.upload_sources.clear();
+        self.conn = Conn::Starting;
+        cx.emit(ConnEvent::State);
+        self._task = cx.spawn(async move |this, cx| {
+            while let Some(e) = rx.next().await {
+                if this.update(cx, |c, cx| c.handle(e, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn handle(&mut self, e: Event, cx: &mut Context<Self>) {
+        match e {
+            Event::Waiting => {
+                self.conn = Conn::Waiting;
+                cx.emit(ConnEvent::State);
+            }
+            Event::Ready { home } => {
+                self.conn = Conn::Ready;
+                self.ever_ready = true;
+                self.home = home;
+                cx.emit(ConnEvent::State);
+            }
+            Event::RemoteHost { name } => {
+                self.remote_host = Some(name.clone());
+                cx.emit(ConnEvent::RemoteHost(name));
+            }
+            Event::TermFolder(t) => cx.emit(ConnEvent::TermFolder(t)),
+            Event::Unavailable { reason } => {
+                self.epoch += 1;
+                self.transfers.connection_lost(&reason);
+                self.edits_connection_lost(&reason);
+                self.in_place.clear();
+                self.upload_sources.clear();
+                self.conn = Conn::Unavailable(reason);
+                self.ops.clear();
+                cx.emit(ConnEvent::State);
+            }
+            Event::NoSftp { reason } => {
+                self.conn = Conn::NoSftp(reason);
+                cx.emit(ConnEvent::State);
+            }
+            Event::ScpMode { reason } => {
+                self.conn = Conn::Scp(reason);
+                cx.emit(ConnEvent::State);
+            }
+            Event::Listing {
+                generation,
+                path,
+                entries,
+            } => {
+                self.ops.retain(|g| *g != generation);
+                cx.emit(ConnEvent::Listing {
+                    generation,
+                    path,
+                    entries,
+                });
+            }
+            Event::Error {
+                generation,
+                message,
+            } => {
+                self.ops.retain(|g| *g != generation);
+                cx.emit(ConnEvent::Error {
+                    generation,
+                    message,
+                });
+            }
+            Event::NotADirectory {
+                generation,
+                path,
+                size,
+            } => cx.emit(ConnEvent::NotADirectory {
+                generation,
+                path,
+                size,
+            }),
+            Event::Counted {
+                generation,
+                items,
+                truncated,
+            } => cx.emit(ConnEvent::Counted {
+                generation,
+                items,
+                truncated,
+            }),
+            Event::OperationFailed { message } => {
+                // Operations are served in order and each is followed by its listing: the oldest one in flight.
+                let generation = self.ops.front().copied().unwrap_or(0);
+                cx.emit(ConnEvent::OperationFailed {
+                    generation,
+                    message,
+                });
+            }
+            other => {
+                if let Some(ended) = self.on_edit_event(&other, cx) {
+                    if let Some(ended) = ended {
+                        cx.emit(ConnEvent::TransferEnded(ended));
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Event::NeedsDirectWrite {
+                    id,
+                    name,
+                    target,
+                    reason,
+                } = &other
+                    && let Some((local, remote_dir)) = self.upload_sources.remove(id)
+                {
+                    self.in_place.push(InPlaceAsk {
+                        id: *id,
+                        name: name.clone(),
+                        target: target.clone(),
+                        reason: reason.clone(),
+                        local,
+                        remote_dir,
+                    });
+                }
+                if let Some(ended) = self.transfers.on_event(&other) {
+                    self.upload_sources.remove(&ended.id);
+                    cx.emit(ConnEvent::TransferEnded(ended));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- Requests (each view passes its own generation) ----
+
+    pub(crate) fn list(&mut self, path: String, generation: u64) -> bool {
+        match self.files() {
+            Some(f) => {
+                f.list(path, generation);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Asks the server where the terminal on this connection is (answered with [`ConnEvent::TermFolder`]).
+    pub(crate) fn probe_terminal_folder(&mut self) {
+        if let Some(f) = self.files() {
+            f.probe_terminal_folder();
+        }
+    }
+
+    pub(crate) fn mkdir(&mut self, dir: String, name: String, generation: u64) {
+        if let Some(f) = self.files() {
+            f.mkdir(dir, name, generation);
+            self.ops.push_back(generation);
+        }
+    }
+
+    pub(crate) fn operate(&mut self, dir: String, op: myxterm_files::Op, generation: u64) {
+        if let Some(f) = self.files() {
+            f.operate(dir, op, generation);
+            self.ops.push_back(generation);
+        }
+    }
+
+    pub(crate) fn count(&mut self, dir: String, names: Vec<String>, generation: u64) {
+        if let Some(f) = self.files() {
+            f.count(dir, names, generation);
+        }
+    }
+
+    /// Downloads remote files or folders into `local_dir` as one batch. `existing` says what a folder does when a
+    /// folder of its name is already there (the dock copies beside it; the Commander merges, asking per file).
+    pub(crate) fn download(
+        &mut self,
+        items: Vec<(String, String, u64)>,
+        local_dir: PathBuf,
+        mode: Mode,
+        existing: ExistingFolder,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        self.test_downloads.push((items.clone(), local_dir.clone()));
+        let Some(f) = self.files() else { return };
+        f.set_keep_dates(crate::downloads::keep_dates());
+        let remotes: Vec<String> = items.iter().map(|(r, _, _)| r.clone()).collect();
+        let ids = f.download_batch_with(remotes, local_dir.clone(), mode, existing);
+        let started = ids
+            .into_iter()
+            .zip(items)
+            .map(|(id, (_, name, size))| (id, name, size))
+            .collect();
+        self.transfers
+            .started(started, false, mode, local_dir.display().to_string());
+        cx.notify();
+    }
+
+    /// A new batch for downloads whose folders arrive one by one (a drag out: SFTP-108): (engine batch, transfer
+    /// model batch). `None` without SFTP.
+    pub(crate) fn begin_batch(&mut self) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if self.client.is_none() && self.conn == Conn::Ready {
+            return Some((0, self.transfers.new_batch()));
+        }
+        let f = self.files()?;
+        f.set_keep_dates(crate::downloads::keep_dates());
+        let engine = f.begin_batch();
+        Some((engine, self.transfers.new_batch()))
+    }
+
+    /// Downloads one remote file or folder `remote` (`name`, `size` from the listing) into `local_dir` as part of
+    /// `batch` (from [`FileConn::begin_batch`]): the dock's download (copy; a folder lands beside a local folder of
+    /// its name, never in it). Returns its transfer id; `None` without SFTP.
+    pub(crate) fn download_in(
+        &mut self,
+        batch: (u64, u64),
+        remote: String,
+        name: String,
+        size: u64,
+        local_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        #[cfg(test)]
+        let id = if self.client.is_none() && self.conn == Conn::Ready {
+            // UI tests: no engine; record the request under a made-up id.
+            self.test_downloads
+                .push((vec![(remote, name.clone(), size)], local_dir.clone()));
+            10_000 + self.test_downloads.len() as u64
+        } else {
+            self.files()?.download_in(
+                batch.0,
+                remote,
+                local_dir.clone(),
+                Mode::Copy,
+                ExistingFolder::KeepBoth,
+            )
+        };
+        #[cfg(not(test))]
+        let id = self.files()?.download_in(
+            batch.0,
+            remote,
+            local_dir.clone(),
+            Mode::Copy,
+            ExistingFolder::KeepBoth,
+        );
+        self.transfers.started_in(
+            batch.1,
+            vec![(id, name, size)],
+            false,
+            Mode::Copy,
+            local_dir.display().to_string(),
+        );
+        cx.notify();
+        Some(id)
+    }
+
+    /// Uploads local files or folders into `remote_dir` as one batch.
+    pub(crate) fn upload(
+        &mut self,
+        paths: Vec<PathBuf>,
+        remote_dir: String,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(f) = self.files() else { return };
+        if paths.is_empty() || remote_dir.is_empty() {
+            return;
+        }
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let ids = f.upload_batch_as(paths.clone(), remote_dir.clone(), mode);
+        for (id, path) in ids.iter().zip(paths) {
+            self.upload_sources.insert(*id, (path, remote_dir.clone()));
+        }
+        let started = ids
+            .into_iter()
+            .zip(names)
+            .map(|(id, name)| (id, name, 0))
+            .collect();
+        self.transfers.started(started, true, mode, remote_dir);
+        cx.notify();
+    }
+
+    /// The user chose to replace the file of the shown in-place question `id` (SCP): the upload runs again, written
+    /// straight onto the file. The conflict policy still applies to the existing file. An id that isn't the shown
+    /// question any more (answered, or a double click) does nothing.
+    pub(crate) fn replace_in_place(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.files().is_none() {
+            return;
+        }
+        let Some(ask) = self.in_place.take_shown(id) else {
+            return;
+        };
+        let Some(f) = self.files() else { return };
+        let id = f.upload_direct(ask.local.clone(), ask.remote_dir.clone());
+        self.upload_sources
+            .insert(id, (ask.local, ask.remote_dir.clone()));
+        self.transfers
+            .started(vec![(id, ask.name, 0)], true, Mode::Copy, ask.remote_dir);
+        cx.notify();
+    }
+
+    /// The user kept the existing file of the shown in-place question `id`: nothing is written.
+    pub(crate) fn keep_in_place(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.in_place.take_shown(id).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Answers the conflict card for `id`. On PROD "apply to all" never extends an Overwrite to other files (B3).
+    pub(crate) fn resolve(&mut self, id: u64, choice: ConflictChoice, cx: &mut Context<Self>) {
+        let all =
+            self.transfers.apply_all && !(self.is_prod() && choice == ConflictChoice::Overwrite);
+        if let Some(f) = &self.client {
+            f.resolve(id, choice, all);
+        }
+        self.transfers.answered(id);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel(&mut self, id: u64) {
+        if let Some(f) = &self.client {
+            f.cancel(id);
+        }
+    }
+
+    pub(crate) fn toggle_checksum(&mut self, cx: &mut Context<Self>) {
+        self.checksum = !self.checksum;
+        if let Some(f) = &self.client {
+            f.set_checksum(self.checksum);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
+        self.transfers.history.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_apply_all(&mut self, cx: &mut Context<Self>) {
+        self.transfers.apply_all = !self.transfers.apply_all;
+        cx.notify();
+    }
+
+    // ---- Edit in a local editor (SFTP-006, SFTP_EDIT_R1) ----
+
+    fn origin(&self) -> Origin {
+        Origin {
+            host: self.label.clone(),
+            server_name: self.remote_host.clone(),
+        }
+    }
+
+    /// The engine, only while SFTP is up (edits need its checked replace: never SCP).
+    fn sftp_client(&self) -> Option<Rc<Files>> {
+        self.client.clone().filter(|_| self.conn == Conn::Ready)
+    }
+
+    /// Copies the remote file `remote` (`size` from the listing) into a private folder and opens it in the editor
+    /// when it has arrived. A file already being edited opens its copy again (no second download). `Err`: why not,
+    /// for the view to say.
+    pub(crate) fn edit_open(
+        &mut self,
+        remote: String,
+        name: String,
+        size: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(why) = edit_blocked(&self.conn) {
+            return Err(why);
+        }
+        if size > MAX_EDIT_BYTES {
+            return Err(too_large_to_edit());
+        }
+        if let Some(t) = self.edits.by_remote(&remote, None) {
+            if t.baseline.is_some() {
+                let (key, file) = (t.key, t.file().to_path_buf());
+                self.launch_editor(key, file, cx);
+            }
+            return Ok(());
+        }
+        let Some(client) = self.sftp_client() else {
+            return Err(tr!("Files isn't connected").into());
+        };
+        let origin = self.origin();
+        let t = self.edits.start(&remote, &name, origin)?;
+        let id = client.download_edit(remote, t.file().to_path_buf());
+        t.transfer = Some(id);
+        let dir = t.dir().display().to_string();
+        self.transfers
+            .started(vec![(id, name, size)], false, Mode::Copy, dir);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Opens a tracked copy in the editor (off the UI thread); a failure becomes a notice in the views.
+    fn launch_editor(&mut self, key: u64, file: PathBuf, cx: &mut Context<Self>) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let setting = crate::edit_copy::editor_for(&name);
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::platform::open_in_editor(&setting, &file) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                eprintln!("myxterm: edit #{key}: the editor didn't start"); // l10n: not-ui log text
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(ConnEvent::EditNotice(tr!(
+                        "The copy is ready, but the editor didn't start: {e}",
+                        e = e
+                    )))
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The edit transfers' events: `None` when `e` isn't about an edit transfer; else handled here, with the
+    /// transfer it ended, if it ended one.
+    fn on_edit_event(&mut self, e: &Event, cx: &mut Context<Self>) -> Option<Option<Ended>> {
+        match e {
+            Event::EditDownloaded {
+                id,
+                local,
+                baseline,
+                verified,
+                ..
+            } => {
+                let t = self.edits.by_transfer(*id)?;
+                t.transfer = None;
+                let key = t.key;
+                let ended = self.transfers.finish(
+                    *id,
+                    Outcome::Done(
+                        local.clone(),
+                        tr!(
+                            "copied for editing · {check}",
+                            check = check_label(verified)
+                        ),
+                    ),
+                );
+                // A link to a file already being edited: one copy per server file, the open one.
+                if let Some(other) = self.edits.by_remote(&baseline.path, Some(key)) {
+                    let (okey, ofile) = (other.key, other.file().to_path_buf());
+                    self.edits.remove(key);
+                    self.launch_editor(okey, ofile, cx);
+                    cx.emit(ConnEvent::EditNotice(
+                        tr!("That file is already open for editing: your copy was opened again")
+                            .into(),
+                    ));
+                    return Some(ended);
+                }
+                let t = self.edits.get_mut(key)?;
+                t.downloaded(baseline.clone());
+                let file = t.file().to_path_buf();
+                self.launch_editor(key, file, cx);
+                Some(ended)
+            }
+            Event::EditUploaded {
+                id,
+                baseline,
+                verified,
+                ..
+            } => {
+                let t = self.edits.by_transfer(*id)?;
+                t.transfer = None;
+                t.uploaded(baseline.clone(), check_label(verified));
+                let ended = self.transfers.finish(
+                    *id,
+                    Outcome::Done(baseline.path.clone(), check_label(verified)),
+                );
+                // A save made during the upload is noticed now.
+                self.check_edits(cx);
+                Some(ended)
+            }
+            Event::EditQuestion {
+                id,
+                kind,
+                path,
+                detail,
+                ..
+            } => {
+                let t = self.edits.by_transfer(*id)?;
+                t.question = Some(EditAsk {
+                    id: *id,
+                    kind: kind.clone(),
+                    path: path.clone(),
+                    detail: detail.clone(),
+                });
+                t.state = EditState::Asking;
+                // Not ended: the engine waits for the answer.
+                Some(None)
+            }
+            Event::TransferFailed { id, message, .. } => {
+                let t = self.edits.by_transfer(*id)?;
+                let key = t.key;
+                t.transfer = None;
+                t.question = None;
+                if t.state == EditState::Opening {
+                    // Nothing to lose: the engine removed what it wrote.
+                    self.edits.remove(key);
+                } else {
+                    eprintln!("myxterm: edit #{key}: not uploaded"); // l10n: not-ui log text
+                    t.state = EditState::Failed(message.clone());
+                }
+                Some(self.transfers.on_event(e))
+            }
+            Event::TransferSkipped { id, .. } | Event::TransferCancelled { id, .. } => {
+                let t = self.edits.by_transfer(*id)?;
+                let key = t.key;
+                t.transfer = None;
+                t.question = None;
+                if t.state == EditState::Opening {
+                    self.edits.remove(key);
+                } else if matches!(e, Event::TransferSkipped { .. }) {
+                    // "Keep my copy": nothing was written; this version doesn't ask again until it changes.
+                    t.state = EditState::Changed;
+                    t.not_now();
+                } else {
+                    t.state = EditState::Failed("cancelled".into());
+                }
+                Some(self.transfers.on_event(e))
+            }
+            _ => None,
+        }
+    }
+
+    /// The connection went: copies still downloading go (nothing to lose); uploads in flight did not happen.
+    fn edits_connection_lost(&mut self, why: &str) {
+        let opening: Vec<u64> = self
+            .edits
+            .items
+            .iter()
+            .filter(|t| t.state == EditState::Opening)
+            .map(|t| t.key)
+            .collect();
+        for k in opening {
+            self.edits.remove(k);
+        }
+        for t in &mut self.edits.items {
+            if t.transfer.take().is_some() || t.question.take().is_some() {
+                t.state = EditState::Failed(tr!("{why}; the copy is kept", why = why));
+            }
+        }
+    }
+
+    /// Looks at every copy (off the UI thread; only a changed size or time is read again) and raises the save card
+    /// for a new version. Called on window activation, when the Files panel takes the keyboard, and on "Check now".
+    pub(crate) fn check_edits(&mut self, cx: &mut Context<Self>) {
+        let jobs = self.edits.to_look();
+        if jobs.is_empty() || self.edit_look {
+            return;
+        }
+        self.edit_look = true;
+        let task = cx.background_executor().spawn(async move {
+            jobs.into_iter()
+                .map(|(key, file, last)| (key, crate::edit_copy::look(&file, last)))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let looks = task.await;
+            let _ = this.update(cx, |c, cx| {
+                c.edit_look = false;
+                c.edits.apply(looks);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Upload (the save card, the strip): the copy goes onto the server path it came from, checked against what was
+    /// copied (the engine asks when the server's file changed). Only through this connection, to the same server.
+    pub(crate) fn edit_upload(&mut self, key: u64, cx: &mut Context<Self>) {
+        let now = self.origin();
+        let client = self.sftp_client();
+        let Some(t) = self.edits.get_mut(key) else {
+            return;
+        };
+        t.uploads += 1;
+        let Some(base) = t.baseline.clone() else {
+            return;
+        };
+        if matches!(t.state, EditState::Uploading | EditState::Asking) {
+            return;
+        }
+        t.save = None;
+        t.discard_ask = false;
+        if !same_server(&t.origin, &now) {
+            t.state = EditState::Failed(
+                tr!("not connected to the same server as when it was opened; the copy is kept")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(client) = client else {
+            t.state = EditState::Failed(
+                tr!("Files isn't connected; reconnect, then press Upload again (the copy is kept)")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+        let id = client.upload_edit(t.file().to_path_buf(), base.clone());
+        t.transfer = Some(id);
+        t.state = EditState::Uploading;
+        let size = t.local.as_ref().map_or(0, |l| l.1);
+        let name = t.name.clone();
+        self.transfers.started(
+            vec![(id, name, size)],
+            true,
+            Mode::Copy,
+            myxterm_files::parent_remote(&base.path),
+        );
+        cx.notify();
+    }
+
+    /// The answer to an engine question (Overwrite theirs / Create it again / Upload anyway = proceed; Keep my copy).
+    pub(crate) fn edit_answer(&mut self, key: u64, answer: EditAnswer, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let Some(t) = self.edits.get_mut(key) else {
+            return;
+        };
+        let Some(q) = t.question.take() else { return };
+        if let Some(c) = client {
+            c.answer_edit(q.id, answer);
+        }
+        t.state = match answer {
+            EditAnswer::Proceed => EditState::Uploading,
+            EditAnswer::Keep => EditState::Changed,
+        };
+        cx.notify();
+    }
+
+    /// "Not now" on the save card.
+    pub(crate) fn edit_not_now(&mut self, key: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.edits.get_mut(key) {
+            t.not_now();
+            cx.notify();
+        }
+    }
+
+    /// Stop tracking: a copy equal to the server's file goes at once with its folder; a changed one asks first
+    /// ("Discard your changes?").
+    pub(crate) fn edit_stop(&mut self, key: u64, cx: &mut Context<Self>) {
+        let Some(t) = self.edits.get_mut(key) else {
+            return;
+        };
+        t.forget_stamp();
+        t.look_now();
+        if t.dirty() {
+            t.save = None;
+            t.discard_ask = true;
+        } else {
+            self.edit_discard(key, cx);
+        }
+        cx.notify();
+    }
+
+    /// Deletes the copy (after "Discard" on a changed one, or a clean Stop tracking). A transfer of it stops first.
+    pub(crate) fn edit_discard(&mut self, key: u64, cx: &mut Context<Self>) {
+        if let Some(id) = self.edits.get(key).and_then(|t| t.transfer)
+            && let Some(c) = &self.client
+        {
+            c.cancel(id);
+        }
+        self.edits.remove(key);
+        cx.notify();
+    }
+
+    /// "Discard your changes?" answered Cancel.
+    pub(crate) fn edit_keep(&mut self, key: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.edits.get_mut(key) {
+            t.discard_ask = false;
+            cx.notify();
+        }
+    }
+}
+
+/// Why this connection can't edit, or `None`.
+pub(crate) fn edit_blocked(conn: &Conn) -> Option<String> {
+    match conn {
+        Conn::Ready => None,
+        Conn::Scp(_) => Some(
+            tr!(
+                "Editing needs SFTP: over SCP a file can't be replaced safely. Download it instead."
+            )
+            .into(),
+        ),
+        _ => Some(tr!("Files isn't connected").into()),
+    }
+}
+
+pub(crate) fn too_large_to_edit() -> String {
+    tr!(
+        "Too large to edit here (over {mib} MiB): download it instead",
+        mib = MAX_EDIT_BYTES >> 20
+    )
+}
+
+/// R1 M7: the same session (`user@host:port`), and the same server name when both are known.
+fn same_server(then: &Origin, now: &Origin) -> bool {
+    then.host == now.host
+        && match (&then.server_name, &now.server_name) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use myxterm_files::FolderSummary;
+
+    fn conflict(id: u64, folder: Option<u64>) -> Event {
+        Event::Conflict {
+            id,
+            name: format!("f{id}"),
+            upload: true,
+            target: format!("/srv/f{id}"),
+            local_size: 1,
+            local_mtime: None,
+            remote_size: 2,
+            remote_mtime: None,
+            folder,
+        }
+    }
+
+    #[test]
+    fn transfers_start_progress_and_end_into_history() {
+        let mut m = TransferModel::default();
+        m.started(
+            vec![(1, "a".into(), 10), (2, "b".into(), 20)],
+            true,
+            Mode::Copy,
+            "/srv".into(),
+        );
+        m.on_event(&Event::TransferProgress {
+            id: 1,
+            name: "a".into(),
+            done: 5,
+            total: 10,
+        });
+        assert_eq!(m.active[0].done, 5);
+        let ended = m
+            .on_event(&Event::TransferFailed {
+                id: 1,
+                name: "a".into(),
+                message: "nope".into(),
+            })
+            .expect("ended");
+        assert!(!ended.ok && !ended.last_into_dir, "b still goes into /srv");
+        let ended = m
+            .on_event(&Event::TransferSkipped {
+                id: 2,
+                name: "b".into(),
+                reason: "exists".into(),
+            })
+            .expect("ended");
+        assert!(ended.last_into_dir);
+        assert!(m.active.is_empty());
+        assert_eq!(m.history.len(), 2);
+        assert!(
+            m.on_event(&Event::TransferCancelled {
+                id: 9,
+                name: "x".into()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn one_answer_clears_the_question_for_every_view() {
+        // Both views render this one model: a card answered in one is gone from the other by construction.
+        let mut m = TransferModel::default();
+        m.started(vec![(7, "dir".into(), 0)], true, Mode::Copy, "/srv".into());
+        m.on_event(&conflict(70, Some(7)));
+        m.on_event(&conflict(71, Some(7)));
+        m.on_event(&conflict(70, Some(7)));
+        assert_eq!(m.conflicts.len(), 2, "a repeated question is shown once");
+        assert_eq!(
+            m.batch_rest(&m.conflicts[0].clone()),
+            1,
+            "the rest of the folder"
+        );
+        m.answered(70);
+        assert_eq!(m.conflicts.len(), 1);
+        // Questions about transfers this connection didn't start are ignored.
+        m.on_event(&conflict(99, None));
+        assert_eq!(m.conflicts.len(), 1);
+        // The folder ends: its remaining questions go with it.
+        m.on_event(&Event::FolderDone {
+            id: 7,
+            name: "dir".into(),
+            upload: true,
+            at: "/srv/dir".into(),
+            summary: FolderSummary {
+                files: 2,
+                folders: 1,
+                ..FolderSummary::default()
+            },
+        });
+        assert!(m.conflicts.is_empty());
+        match &m.history[0].outcome {
+            Outcome::Folder(at, line, complete) => {
+                assert_eq!(at, "/srv/dir");
+                assert_eq!(line, "2 files, 1 folder");
+                assert!(complete);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ask(id: u64, name: &str) -> InPlaceAsk {
+        InPlaceAsk {
+            id,
+            name: name.into(),
+            target: format!("/cfg/{name}"),
+            reason: "SCP writes straight onto the file name".into(),
+            local: PathBuf::from(format!("/tmp/{name}")),
+            remote_dir: "/cfg".into(),
+        }
+    }
+
+    #[test]
+    fn in_place_answers_name_the_file_not_a_list_position() {
+        let mut q = InPlaceQueue::default();
+        q.push(ask(10, "a.cfg"));
+        q.push(ask(11, "b.cfg"));
+        q.push(ask(10, "a.cfg"));
+        assert_eq!(q.len(), 2, "one question per transfer");
+        assert_eq!(q.take_shown(10).map(|a| a.name), Some("a.cfg".into()));
+        // A double click (or a click that lands after the list moved) is a no-op, never an answer for b.cfg.
+        assert!(q.take_shown(10).is_none());
+        assert_eq!(q.shown().map(|a| a.id), Some(11));
+        // Only the question on screen can be answered.
+        q.push(ask(12, "c.cfg"));
+        assert!(q.take_shown(12).is_none());
+        assert_eq!(q.take_shown(11).map(|a| a.id), Some(11));
+        assert_eq!(q.take_shown(12).map(|a| a.id), Some(12));
+        for i in 0..100 {
+            q.push(ask(100 + i, "x"));
+        }
+        assert_eq!(q.len(), IN_PLACE_CAP, "bounded");
+    }
+
+    #[test]
+    fn an_unverified_scp_upload_never_reads_as_verified() {
+        let label = check_label(&Verified::NotVerified {
+            reason: "read-back over SCP failed".into(),
+        });
+        assert!(label.starts_with("written, not verified"), "{label}");
+        assert!(!label.contains("size verified"), "{label}");
+    }
+
+    #[test]
+    fn an_in_place_question_ends_the_upload_without_writing() {
+        // SCP mode: the device has the file and SCP can only write in place, so the engine stopped before writing.
+        let mut m = TransferModel::default();
+        m.started(
+            vec![(3, "fw.bin".into(), 0)],
+            true,
+            Mode::Copy,
+            "flash:".into(),
+        );
+        let ended = m
+            .on_event(&Event::NeedsDirectWrite {
+                id: 3,
+                name: "fw.bin".into(),
+                target: "flash:/fw.bin".into(),
+                reason: "SCP writes straight onto the file name".into(),
+            })
+            .expect("ended");
+        assert!(!ended.ok);
+        assert!(m.active.is_empty(), "nothing keeps spinning in the strip");
+        assert!(
+            matches!(&m.history[0].outcome, Outcome::Skipped(w) if w.contains("flash:/fw.bin")),
+            "{:?}",
+            m.history[0].outcome
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_fails_what_runs_and_drops_questions() {
+        let mut m = TransferModel::default();
+        m.started(vec![(1, "a".into(), 1)], false, Mode::Move, "/tmp".into());
+        m.on_event(&conflict(1, None));
+        m.connection_lost("the SSH connection ended");
+        assert!(m.active.is_empty() && m.conflicts.is_empty());
+        assert_eq!(
+            m.history[0].outcome,
+            Outcome::Failed("the SSH connection ended".into())
+        );
+    }
+
+    #[test]
+    fn moves_say_whether_the_source_went() {
+        let mut m = TransferModel::default();
+        m.started(
+            vec![(1, "a".into(), 1), (2, "b".into(), 1)],
+            false,
+            Mode::Move,
+            "/tmp".into(),
+        );
+        let done = |id, source| Event::TransferDone {
+            id,
+            name: "x".into(),
+            local_or_remote: "/tmp/x".into(),
+            bytes: 1,
+            verified: Verified::Sha256("ab".into()),
+            commit: myxterm_files::Commit::Local,
+            source,
+        };
+        m.on_event(&done(1, SourceAfter::Removed));
+        m.on_event(&done(2, SourceAfter::KeptBecause("it changed".into())));
+        let lines: Vec<String> = m
+            .history
+            .iter()
+            .map(|f| match &f.outcome {
+                Outcome::Done(_, check) => check.clone(),
+                o => format!("{o:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "SHA-256 verified · copied, source kept (it changed)",
+                "SHA-256 verified · moved"
+            ]
+        );
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut m = TransferModel::default();
+        for i in 0..(HISTORY_CAP as u64 + 10) {
+            m.started(vec![(i, "f".into(), 0)], true, Mode::Copy, "/".into());
+            m.on_event(&Event::TransferCancelled {
+                id: i,
+                name: "f".into(),
+            });
+        }
+        assert_eq!(m.history.len(), HISTORY_CAP);
+    }
+}

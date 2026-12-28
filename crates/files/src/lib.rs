@@ -1,0 +1,7467 @@
+//! Files panel engine (SFTP-001/003, v0.3 transport).
+//!
+//! The terminal's `ssh` runs as an OpenSSH *master* (ControlMaster) with a private control socket. This engine opens the
+//! SFTP subsystem **through that existing connection** (`ssh -s … sftp` with `ControlMaster=no` and `BatchMode=yes`), so it
+//! can never ask for a password or MFA code a second time (pain point 2, REG-008), and speaks the SFTP protocol with
+//! `russh-sftp` over the child's stdio. Everything runs on a dedicated thread with its own Tokio runtime: a slow or broken
+//! SFTP server can never block the terminal or the UI (REG-001/002), and a missing subsystem is reported within a timeout
+//! (REG-059).
+//!
+//! The same engine also runs over the built-in SSH engine's own connection (SSH-013): the caller hands it a
+//! [`Channels`] provider ([`Files::start_on`]) that opens the SFTP subsystem and the two constant helper commands as new
+//! channels on the terminal's authenticated connection. Listing, transfers, temp files, verification and the conflict
+//! policy are the same code for both transports; only how bytes reach the server differs.
+//!
+//! Browsing and transfers are served concurrently on that thread: listings never wait behind a large download, and
+//! transfers run one at a time from a bounded FIFO queue. Every transfer is cancellable and never leaves a partial file.
+
+#![forbid(unsafe_code)]
+
+mod edit;
+mod ftp;
+pub mod ftp_signin;
+pub mod local;
+mod remote;
+mod scp;
+mod sftp;
+mod tree;
+
+pub use edit::{EditAnswer, EditBaseline, EditQuestionKind, MAX_EDIT_BYTES};
+use edit::{EditApprovals, EditShown};
+pub use remote::{Caps, HashCap, NoclobberCommit};
+use remote::{ErrorKind, FsError, Meta, NoHash, RemoteFs, Seal};
+use russh_sftp::client::SftpSession;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+/// How to reach the remote through the terminal's master connection.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    /// `ssh` options identical to the terminal's (ControlPath, -p, -J, -l …), so `%C` resolves to the same socket.
+    pub options: Vec<String>,
+    /// `[user@]host`.
+    pub destination: String,
+    /// Human label for messages, e.g. `tester@127.0.0.1:2201`.
+    pub label: String,
+}
+
+/// A future returned by a [`Channels`] provider (boxed so the trait stays object-safe).
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The SFTP subsystem's byte stream.
+pub trait SftpIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> SftpIo for T {}
+
+/// Why [`Channels::open_sftp`] gave no stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// The server has no SFTP subsystem or refused it (switches, routers, firewalls): an expected, calm answer.
+    NoSftp(String),
+    /// The connection or the channel failed.
+    Failed(String),
+}
+
+/// What one of the engine's constant helper commands printed (stdout only, capped) and its exit status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub stdout: Vec<u8>,
+    pub exit_status: Option<u32>,
+}
+
+/// New channels on a connection the caller owns and has already authenticated (the built-in engine's terminal
+/// connection). The engine never signs in through this: it only opens channels, so there is no second login and no
+/// second host-key prompt. The provider must not keep the connection alive on its own: closing the terminal tab
+/// closes the connection, and with it every channel opened here.
+pub trait Channels: Send + Sync + 'static {
+    /// True once the connection is signed in and the terminal's shell is open.
+    fn is_ready(&self) -> bool;
+    /// Resolves `Ok` once ready, or `Err(reason)` when it never will be (sign-in failed, tab closed).
+    fn ready(&self) -> BoxFuture<'_, Result<(), String>>;
+    /// Opens a new `sftp` subsystem channel.
+    fn open_sftp(&self) -> BoxFuture<'_, Result<Box<dyn SftpIo>, OpenError>>;
+    /// Runs `argv` (no PTY; quoted for a POSIX shell by the provider), writes `stdin` then EOF, and collects at most
+    /// `max_stdout` bytes of stdout. Dropping the future closes the channel.
+    fn exec(
+        &self,
+        argv: Vec<String>,
+        stdin: Vec<u8>,
+        max_stdout: usize,
+    ) -> BoxFuture<'_, Result<CommandOutput, String>>;
+    /// Resolves, with a reason, when the connection ends.
+    fn closed(&self) -> BoxFuture<'static, String>;
+    /// Runs `command` without a PTY and returns its stdin/stdout as one byte stream (SCP mode, SFTP-002). The
+    /// command string reaches the remote shell **verbatim**: the engine builds it from constants and one path quoted
+    /// for a POSIX shell. Dropping the stream closes the channel. Providers that can't do this keep the default.
+    fn open_exec(&self, command: String) -> BoxFuture<'_, Result<Box<dyn SftpIo>, String>> {
+        let _ = command;
+        Box::pin(std::future::ready(Err(
+            "this connection can't open command channels".to_string(),
+        )))
+    }
+    /// The server's SSH identification (`SSH-2.0-OpenSSH_for_Windows_9.5`), when known. SCP mode sends only plain
+    /// paths to Windows OpenSSH, whose command shell doesn't follow POSIX quoting.
+    fn server_software(&self) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub mtime: Option<u32>,
+    pub permissions: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Waiting for the terminal to finish signing in.
+    Waiting,
+    /// SFTP is up; `home` is the remote start directory.
+    Ready { home: String },
+    /// What `hostname` prints on the bound host (validated host-name characters only), for matching the terminal's
+    /// OSC 7 reports (SFTP-003). Not sent when the server can't run commands.
+    RemoteHost { name: String },
+    /// The answer to [`Files::probe_terminal_folder`]: where the terminal's foreground program is, read from the
+    /// server's `/proc` through the same connection (for shells that send no OSC 7).
+    TermFolder(TermFolder),
+    /// A listing for request `generation` (stale generations are ignored by the UI: REG-004).
+    Listing {
+        generation: u64,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
+    /// A request failed; the panel stays usable.
+    Error { generation: u64, message: String },
+    /// The requested path exists but is not a folder (e.g. a symlink to a file); the UI decides what to do with it.
+    NotADirectory {
+        generation: u64,
+        path: String,
+        size: u64,
+    },
+    /// SFTP can't be used on this connection (connection gone, not signed in, channel failed). The terminal is
+    /// unaffected.
+    Unavailable { reason: String },
+    /// The server has no SFTP subsystem or refused it (network devices). Not an error: the UI stays quiet unless the
+    /// user opened Files on this tab. The terminal is unaffected. Followed by [`Event::ScpMode`] on SSH connections.
+    NoSftp { reason: String },
+    /// SCP mode (SFTP-002): after [`Event::NoSftp`], the engine serves single-file transfers over SCP on separate
+    /// exec channels. There is no browsing: [`Files::download`] takes a typed remote file path and [`Files::upload`]
+    /// a typed remote folder. An upload onto a free name is written in place (no temporary file on the device); one
+    /// that would replace a file asks first ([`Event::NeedsDirectWrite`], then [`Files::upload_direct`]). The
+    /// terminal is unaffected by anything that happens here.
+    ScpMode { reason: String },
+    TransferProgress {
+        id: u64,
+        name: String,
+        done: u64,
+        total: u64,
+    },
+    /// Only sent after verification passed and the temporary file was moved into place (XFER-002).
+    TransferDone {
+        id: u64,
+        name: String,
+        local_or_remote: String,
+        bytes: u64,
+        verified: Verified,
+        commit: Commit,
+        /// For a move ([`Mode::Move`]): whether the source was removed after the verified commit.
+        source: SourceAfter,
+    },
+    TransferFailed {
+        id: u64,
+        name: String,
+        message: String,
+    },
+    /// Cancelled by the user; any partial file was removed.
+    TransferCancelled { id: u64, name: String },
+    /// The upload can't go through a temporary file on this server (FTP without `RNFR`/`RNTO`, R1 B6), so it
+    /// stopped before anything was written. Writing straight onto `target` is possible with
+    /// [`Files::upload_direct`], but an interrupted in-place write destroys the old file: the UI must ask (a card
+    /// naming host and path, no default button, never remembered for PROD). Never done automatically.
+    NeedsDirectWrite {
+        id: u64,
+        name: String,
+        /// The remote path an in-place write would replace or create.
+        target: String,
+        reason: String,
+    },
+    /// The target already exists and the policy is Ask: the transfer waits (browsing goes on) until
+    /// [`Files::resolve`] or [`Files::cancel`]. Nothing has been written yet (XFER-102).
+    Conflict {
+        id: u64,
+        name: String,
+        /// Upload (the existing file is on the server) or download (it is local).
+        upload: bool,
+        /// The full path that would be replaced (remote POSIX path or local path).
+        target: String,
+        local_size: u64,
+        local_mtime: Option<u32>,
+        remote_size: u64,
+        remote_mtime: Option<u32>,
+        /// The folder transfer (its id) this file belongs to, when it is part of one.
+        folder: Option<u64>,
+    },
+    /// A folder transfer made progress: one more file of it finished (verified, skipped or failed).
+    FolderProgress {
+        id: u64,
+        name: String,
+        files_done: u64,
+        files_seen: u64,
+        bytes_done: u64,
+    },
+    /// A folder transfer ended (all files verified, or with the failures it lists). Files that finished are complete
+    /// and verified; nothing is left half-written.
+    FolderDone {
+        id: u64,
+        name: String,
+        upload: bool,
+        /// Where the folder landed (local path or remote path).
+        at: String,
+        summary: FolderSummary,
+    },
+    /// The target existed and the policy (or the user) chose not to replace it; nothing was written.
+    TransferSkipped {
+        id: u64,
+        name: String,
+        reason: String,
+    },
+    /// A file operation (new folder, …) failed. The current listing stays valid; a fresh one follows.
+    OperationFailed { message: String },
+    /// Answer to [`Files::count`]: entries a delete would remove (the selected ones and everything below them),
+    /// stopped at [`MAX_DELETE_ENTRIES`] (`truncated`).
+    Counted {
+        generation: u64,
+        items: u64,
+        truncated: bool,
+    },
+    /// [`Files::download_edit`] finished: `local` is the private copy (0600 on Unix), `baseline` what the server's file
+    /// was (canonical path, size, time, owner, mode, SHA-256 of the bytes copied). Keep the baseline for
+    /// [`Files::upload_edit`].
+    EditDownloaded {
+        id: u64,
+        name: String,
+        local: String,
+        baseline: EditBaseline,
+        verified: Verified,
+    },
+    /// [`Files::upload_edit`] replaced (or created again) the server's file with the local copy. `baseline` is the new
+    /// one, from our own temporary file before the rename and the SHA-256 we sent (R1 M3): pass it to the next save.
+    EditUploaded {
+        id: u64,
+        name: String,
+        baseline: EditBaseline,
+        verified: Verified,
+        commit: Commit,
+    },
+    /// An edit upload stopped before replacing anything and waits for [`Files::answer_edit`] (or [`Files::cancel`]).
+    /// Never answered by a conflict policy or an "apply to all" answer. `path` is the server path the save is for;
+    /// `detail` a sentence naming what was found. [`EditQuestionKind::Retargeted`] accepts only "keep".
+    EditQuestion {
+        id: u64,
+        name: String,
+        kind: EditQuestionKind,
+        path: String,
+        detail: String,
+    },
+}
+
+/// A file operation in one folder (SFTP-004). Names are single names in that folder, never paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// Refused when `to` already exists: a rename never replaces anything.
+    Rename { from: String, to: String },
+    /// Files and symlinks are removed (a link, never its target). Folders only with `recursive`, which removes
+    /// at most [`MAX_DELETE_ENTRIES`] entries and refuses (deleting nothing more) beyond that.
+    ///
+    /// Each item carries the kind the user saw when confirming. Before anything is removed, every item is checked
+    /// again: one that is gone, or is now a folder where a file was shown (or the other way round), stops the whole
+    /// delete with nothing removed. Only items shown as folders are ever descended into.
+    Delete {
+        items: Vec<DeleteItem>,
+        recursive: bool,
+    },
+    /// Permission bits (`mode & 0o7777`).
+    Chmod { name: String, mode: u32 },
+}
+
+/// One entry of an [`Op::Delete`], as the confirmation showed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteItem {
+    pub name: String,
+    /// Shown as a folder (a real folder, not a link to one).
+    pub is_dir: bool,
+}
+
+impl DeleteItem {
+    pub fn new(name: impl Into<String>, is_dir: bool) -> DeleteItem {
+        DeleteItem {
+            name: name.into(),
+            is_dir,
+        }
+    }
+}
+
+/// What a downloaded folder does when `local_dir` already holds a folder of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExistingFolder {
+    /// Copy into it: files that exist there are conflicts (asked per the policy), new files are added.
+    #[default]
+    Merge,
+    /// Never write into it: the folder is copied beside it as `name (1)`, `name (2)` … (created atomically, so a
+    /// folder that appears meanwhile is never merged into either). The Files dock uses this, because its target is
+    /// any folder the user chose (a server-chosen tree must not add files to `.ssh` or a repository unasked).
+    KeepBoth,
+}
+
+/// Most entries one recursive delete removes; bigger trees are refused with a message.
+pub const MAX_DELETE_ENTRIES: u64 = 10_000;
+/// Deepest folder level a recursive delete or count descends to.
+const MAX_DELETE_DEPTH: usize = 64;
+
+/// What to do when a transfer's target already exists (XFER-102). The default is [`ConflictPolicy::Ask`]: nothing is
+/// ever overwritten silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictPolicy {
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    /// Keep both: the new file gets the first free `name (1).ext`.
+    Rename,
+    /// Replace only when the source is strictly newer (mtime); otherwise skip. Unknown dates skip.
+    NewerOnly,
+}
+
+/// An answer to [`Event::Conflict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Overwrite,
+    Skip,
+    Rename,
+    NewerOnly,
+}
+
+impl From<ConflictChoice> for ConflictPolicy {
+    fn from(c: ConflictChoice) -> ConflictPolicy {
+        match c {
+            ConflictChoice::Overwrite => ConflictPolicy::Overwrite,
+            ConflictChoice::Skip => ConflictPolicy::Skip,
+            ConflictChoice::Rename => ConflictPolicy::Rename,
+            ConflictChoice::NewerOnly => ConflictPolicy::NewerOnly,
+        }
+    }
+}
+
+impl ConflictPolicy {
+    fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    fn from_u8(v: u8) -> ConflictPolicy {
+        match v {
+            1 => ConflictPolicy::Overwrite,
+            2 => ConflictPolicy::Skip,
+            3 => ConflictPolicy::Rename,
+            4 => ConflictPolicy::NewerOnly,
+            _ => ConflictPolicy::Ask,
+        }
+    }
+}
+
+/// What was checked before a transfer was reported as done (XFER-002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verified {
+    /// The SHA-256 of the local file equals the server's (`sha256sum` / `shasum -a 256` through the same connection).
+    Sha256(String),
+    /// Size matched, and the modification time too where the server reports one ("size verified"). No checksum was
+    /// computed; `checksum_unavailable` says why when one was asked for (pure-SFTP server, no exec, …).
+    Size {
+        checksum_unavailable: Option<String>,
+    },
+    /// An upload to a back end without file handles (FTP): size (and the SHA-256, where the server has `HASH` or
+    /// `XSHA256`) were checked **by name**, so someone else with write access to the folder could have swapped the
+    /// temporary file between the checks (R1 Q1).
+    ByName {
+        sha256: Option<String>,
+        checksum_unavailable: Option<String>,
+    },
+    /// Written, but nothing was checked (SCP upload whose read-back failed or wasn't asked for): the device only
+    /// acknowledged the bytes. `reason` says why. Never shown as a verification.
+    NotVerified { reason: String },
+}
+
+impl Verified {
+    /// Short label for the transfer strip.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Verified::Sha256(_) => "SHA-256 verified",
+            Verified::Size { .. } => "size verified",
+            Verified::ByName {
+                sha256: Some(_), ..
+            } => "SHA-256 verified (checked by name)",
+            Verified::ByName { sha256: None, .. } => "size verified (checked by name)",
+            Verified::NotVerified { .. } => "written, not verified",
+        }
+    }
+
+    /// The same result, checked by name rather than through a handle.
+    fn by_name(self) -> Verified {
+        match self {
+            Verified::Sha256(h) => Verified::ByName {
+                sha256: Some(h),
+                checksum_unavailable: None,
+            },
+            Verified::Size {
+                checksum_unavailable,
+            } => Verified::ByName {
+                sha256: None,
+                checksum_unavailable,
+            },
+            v @ (Verified::ByName { .. } | Verified::NotVerified { .. }) => v,
+        }
+    }
+}
+
+/// How the finished temporary file was moved into place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commit {
+    /// Remote, onto a free name: `hardlink@openssh.com` then removal of the temporary name. A link can't replace
+    /// anything on any server, so this never clobbers a file that appeared meanwhile.
+    Link,
+    /// Remote, onto a free name, on a server without the hardlink extension (or a file system without links): the
+    /// name was checked free immediately before a plain SFTP rename. OpenSSH refuses to rename onto an existing
+    /// file; other servers may not, so a file created in the instant between the check and the rename could be
+    /// replaced. Not guaranteed no-clobber on such servers.
+    Rename,
+    /// Remote, replacing a file: `posix-rename@openssh.com`, atomic.
+    PosixRename,
+    /// Remote, replacing a file on a server without posix-rename: the old file is renamed aside (unique name), the new
+    /// one is renamed in, then the old one is deleted. Not atomic (a reader may briefly see no file); if the second
+    /// step fails the old file is put back, and if that fails too the transfer fails and says where both files are.
+    ReplaceFallback,
+    /// Local: atomic rename over the old file, or a hard link onto a free name (never clobbers; on file systems without
+    /// hard links a checked rename, with the same small window as [`Commit::Rename`]).
+    Local,
+    /// Remote, replacing a file on a server that renames over an existing file when asked (FTP `RNTO`): one step,
+    /// but whether it is atomic depends on the server ("replaced by rename; atomic only if the server's rename is").
+    RenameOver,
+    /// Remote, written straight onto the final name because the user chose it for a server that can't take a
+    /// temporary file (R1 B6): "written in place, not atomic". An interrupted write would have destroyed the old file.
+    Direct,
+}
+
+/// Copy, or move (copy, verify, then remove the source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Copy,
+    /// The source of each file is removed only after that file's verified commit, and only if it is still the file
+    /// that was copied (same size and time, a regular file). A folder is removed only once it is empty.
+    Move,
+}
+
+/// What happened to the source after a transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SourceAfter {
+    /// A copy: the source is untouched.
+    #[default]
+    Kept,
+    /// A move: the source was removed after the verified commit.
+    Removed,
+    /// A move, but the source was left in place (it changed, is a link, or couldn't be removed): why.
+    KeptBecause(String),
+}
+
+/// The result of a folder transfer (M1 of FTP_COMMANDER_R1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderSummary {
+    /// Files copied and verified.
+    pub files: u64,
+    /// Folders created or merged into (including the top folder).
+    pub folders: u64,
+    pub bytes: u64,
+    /// Files whose target existed and was kept (policy or answer).
+    pub skipped: u64,
+    pub failed: u64,
+    /// Symbolic links found and not followed (never copied: links are not followed in folder copies).
+    pub links_skipped: u64,
+    /// Sockets, devices, pipes: never copied.
+    pub special_skipped: u64,
+    /// Names that can't be represented on the other side (not UTF-8, unsafe on this OS).
+    pub names_skipped: u64,
+    pub cancelled: bool,
+    /// The walk stopped at a limit (entries or depth), or because the connection ended: why.
+    pub stopped: Option<String>,
+    /// The first failures, at most [`MAX_FOLDER_ERRORS`].
+    pub errors: Vec<String>,
+    /// A move: sources removed (files and folders) and items left in place.
+    pub moved: Option<(u64, u64)>,
+}
+
+/// Failures listed in a [`FolderSummary`] (more are counted, not listed).
+pub const MAX_FOLDER_ERRORS: usize = 20;
+/// Entries one folder transfer walks at most (files, folders, links); the walk stops there and says so.
+pub const MAX_FOLDER_ENTRIES: u64 = 100_000;
+/// Deepest folder level a folder transfer descends to.
+pub const MAX_FOLDER_DEPTH: usize = 64;
+
+impl FolderSummary {
+    /// True when every file arrived (nothing failed, skipped, left out or stopped).
+    pub fn complete(&self) -> bool {
+        self.failed == 0
+            && self.skipped == 0
+            && self.links_skipped == 0
+            && self.special_skipped == 0
+            && self.names_skipped == 0
+            && !self.cancelled
+            && self.stopped.is_none()
+    }
+
+    /// One line for the transfer strip, e.g. "12 files, 3 folders, 4.1 MB · 2 links not followed".
+    pub fn describe(&self) -> String {
+        let plural =
+            |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = vec![format!(
+            "{}, {}",
+            plural(self.files, "file", "files"),
+            plural(self.folders, "folder", "folders")
+        )];
+        if let Some((removed, left)) = self.moved {
+            parts = vec![if left == 0 {
+                format!("moved {}", plural(removed, "item", "items"))
+            } else {
+                format!(
+                    "moved {removed} of {}, {left} left in place",
+                    removed + left
+                )
+            }];
+        }
+        if self.cancelled {
+            parts.push("cancelled".into());
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} failed", self.failed));
+        }
+        if self.skipped > 0 {
+            parts.push(format!("{} skipped (already there)", self.skipped));
+        }
+        if self.links_skipped > 0 {
+            parts.push(plural(
+                self.links_skipped,
+                "link not followed",
+                "links not followed",
+            ));
+        }
+        if self.special_skipped > 0 {
+            parts.push(format!("{} special files skipped", self.special_skipped));
+        }
+        if self.names_skipped > 0 {
+            parts.push(format!("{} names not representable", self.names_skipped));
+        }
+        if let Some(why) = &self.stopped {
+            parts.push(format!("stopped: {why}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug)]
+enum Request {
+    List {
+        path: String,
+        generation: u64,
+    },
+    MakeDir {
+        dir: String,
+        name: String,
+        generation: u64,
+    },
+    /// Rename, delete, chmod (SFTP-004): one operation in `dir`, then a fresh listing of `dir`.
+    Op {
+        dir: String,
+        op: Op,
+        generation: u64,
+    },
+    /// Count what deleting `names` would remove (for the confirmation).
+    Count {
+        dir: String,
+        names: Vec<String>,
+        generation: u64,
+    },
+    Transfer(TransferRequest),
+    /// The user answered a parked conflict, or cancelled a transfer (forwarded to the transfer loop).
+    Answer(Answer),
+    /// Where is the terminal's foreground program? (answered with [`Event::TermFolder`]).
+    TermFolder,
+    #[cfg(test)]
+    KillTransport,
+}
+
+/// Where the terminal on this connection is, as the server's `/proc` tells it ([`Files::probe_terminal_folder`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermFolder {
+    /// The folder of the terminal's foreground program on the bound host (absolute, no control characters).
+    Here(String),
+    /// The foreground program is a client for another machine or container (`ssh`, `telnet`, `docker` …): its name.
+    Elsewhere(String),
+    /// Can't tell: not Linux, no `/proc`, a shell that can't run commands, another user's process (`sudo -i`), or
+    /// more than one terminal on this connection.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    Resolve {
+        id: u64,
+        choice: ConflictChoice,
+        apply_all: bool,
+    },
+    Cancel(u64),
+    /// The user answered an [`Event::EditQuestion`].
+    Edit {
+        id: u64,
+        answer: EditAnswer,
+    },
+}
+
+/// The user's answer and the (size, mtime) of the existing file the question showed: the answer only applies while
+/// the file is still exactly that one (M1).
+type Given = (ConflictChoice, (u64, Option<u32>));
+
+#[derive(Debug, Clone)]
+enum TransferRequest {
+    Download {
+        id: u64,
+        remote: String,
+        local_dir: PathBuf,
+        /// The user's answer to this transfer's conflict question, once given (re-run after parking).
+        answer: Option<Given>,
+        mode: Mode,
+        /// The folder transfer this file belongs to (its files never follow links, see [`tree`]).
+        folder: Option<u64>,
+        /// A top-level folder whose local target already exists: merged into, or copied beside it.
+        existing: ExistingFolder,
+    },
+    Upload {
+        id: u64,
+        local: PathBuf,
+        remote_dir: String,
+        answer: Option<Given>,
+        mode: Mode,
+        folder: Option<u64>,
+        /// Write straight onto the final name (R1 B6), only when the user chose it after [`Event::NeedsDirectWrite`].
+        direct: bool,
+    },
+    /// [`Files::download_edit`]: one regular file to exactly `local_file`.
+    EditDownload {
+        id: u64,
+        remote: String,
+        local_file: PathBuf,
+    },
+    /// [`Files::upload_edit`]: `local` onto `baseline.path`, checked against the baseline; `approvals` are the user's
+    /// answers to its questions so far.
+    EditUpload {
+        id: u64,
+        local: PathBuf,
+        baseline: Box<EditBaseline>,
+        approvals: EditApprovals,
+    },
+}
+
+impl TransferRequest {
+    fn id(&self) -> u64 {
+        match self {
+            TransferRequest::Download { id, .. }
+            | TransferRequest::Upload { id, .. }
+            | TransferRequest::EditDownload { id, .. }
+            | TransferRequest::EditUpload { id, .. } => *id,
+        }
+    }
+
+    fn folder(&self) -> Option<u64> {
+        match self {
+            TransferRequest::Download { folder, .. } | TransferRequest::Upload { folder, .. } => {
+                *folder
+            }
+            TransferRequest::EditDownload { .. } | TransferRequest::EditUpload { .. } => None,
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        match self {
+            TransferRequest::Download { mode, .. } | TransferRequest::Upload { mode, .. } => *mode,
+            TransferRequest::EditDownload { .. } | TransferRequest::EditUpload { .. } => Mode::Copy,
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            TransferRequest::Download { remote, .. }
+            | TransferRequest::EditDownload { remote, .. } => basename(remote),
+            TransferRequest::Upload { local, .. } => local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            // The server's name, never the local copy's (R1 B2).
+            TransferRequest::EditUpload { baseline, .. } => basename(&baseline.path),
+        }
+    }
+
+    /// Sets the answer to a conflict question. Edit transfers take no conflict answers (R1 M1).
+    fn set_answer(&mut self, choice: Option<Given>) {
+        match self {
+            TransferRequest::Download { answer, .. } | TransferRequest::Upload { answer, .. } => {
+                *answer = choice
+            }
+            TransferRequest::EditDownload { .. } | TransferRequest::EditUpload { .. } => {}
+        }
+    }
+
+    fn is_edit(&self) -> bool {
+        matches!(
+            self,
+            TransferRequest::EditDownload { .. } | TransferRequest::EditUpload { .. }
+        )
+    }
+}
+
+/// One queued or running transfer.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    cancelled: bool,
+    batch: u64,
+    /// The folder transfer this file belongs to: cancelling the folder stops it too.
+    parent: Option<u64>,
+}
+
+/// Transfers started together ("apply to all in this batch").
+#[derive(Debug, Default)]
+struct Batch {
+    remaining: usize,
+    choice: Option<ConflictChoice>,
+}
+
+/// Shared between the UI handle and the worker: transfers that are queued, parked or running, whether the user
+/// cancelled them, and their batches. Entries are removed when a transfer ends, so all of it is bounded by the
+/// transfer queue.
+struct Control {
+    transfers: Mutex<HashMap<u64, Entry>>,
+    batches: Mutex<HashMap<u64, Batch>>,
+    closed: AtomicBool,
+    /// Verify transfers with SHA-256 on both sides (off: size + mtime only). On by default; servers that can't run
+    /// the checksum command fall back to "size verified" with the reason.
+    checksum: AtomicBool,
+    /// Downloaded files keep the server's modification time (off: the time of the download). On by default.
+    keep_dates: AtomicBool,
+    /// [`ConflictPolicy`] as `u8`.
+    policy: std::sync::atomic::AtomicU8,
+    /// Transfer and batch ids (the handle's and the files of folder transfers share one space).
+    next_id: AtomicU64,
+    /// [`STALL_TIMEOUT`] in milliseconds (tests shorten it).
+    stall_ms: AtomicU64,
+}
+
+impl Default for Control {
+    fn default() -> Control {
+        Control {
+            transfers: Mutex::default(),
+            batches: Mutex::default(),
+            closed: AtomicBool::new(false),
+            checksum: AtomicBool::new(true),
+            keep_dates: AtomicBool::new(true),
+            policy: std::sync::atomic::AtomicU8::new(ConflictPolicy::Ask.to_u8()),
+            next_id: AtomicU64::new(1),
+            stall_ms: AtomicU64::new(STALL_TIMEOUT.as_millis() as u64),
+        }
+    }
+}
+
+impl Control {
+    fn fresh_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register(&self, id: u64, batch: u64) {
+        self.register_in(id, batch, None);
+    }
+
+    fn register_in(&self, id: u64, batch: u64, parent: Option<u64>) {
+        if let Ok(mut t) = self.transfers.lock() {
+            t.insert(
+                id,
+                Entry {
+                    cancelled: false,
+                    batch,
+                    parent,
+                },
+            );
+        }
+        if let Ok(mut b) = self.batches.lock() {
+            b.entry(batch).or_default().remaining += 1;
+        }
+    }
+
+    /// Registers a file of folder transfer `parent`, in the folder's batch ("apply to all" covers the whole folder).
+    fn register_child(&self, parent: u64) -> u64 {
+        let id = self.fresh_id();
+        let batch = self.batch_of(parent).unwrap_or(parent);
+        self.register_in(id, batch, Some(parent));
+        id
+    }
+
+    fn parent_of(&self, id: u64) -> Option<u64> {
+        self.transfers.lock().ok()?.get(&id).and_then(|e| e.parent)
+    }
+
+    fn cancel(&self, id: u64) {
+        if let Ok(mut t) = self.transfers.lock()
+            && let Some(e) = t.get_mut(&id)
+        {
+            e.cancelled = true;
+        }
+    }
+
+    /// How long one read or write of a transfer may move nothing.
+    fn stall(&self) -> Duration {
+        Duration::from_millis(self.stall_ms.load(Ordering::Relaxed))
+    }
+
+    /// True once the user cancelled `id` or dropped the handle: the transfer stops before its next chunk.
+    fn stopped(&self, id: u64) -> bool {
+        self.closed.load(Ordering::Relaxed)
+            || self
+                .transfers
+                .lock()
+                .map(|t| {
+                    t.get(&id).is_some_and(|e| {
+                        e.cancelled
+                            || e.parent
+                                .and_then(|p| t.get(&p))
+                                .is_some_and(|p| p.cancelled)
+                    })
+                })
+                .unwrap_or(true)
+    }
+
+    fn finish(&self, id: u64) {
+        let batch = self
+            .transfers
+            .lock()
+            .ok()
+            .and_then(|mut t| t.remove(&id))
+            .map(|e| e.batch);
+        if let Some(batch) = batch
+            && let Ok(mut b) = self.batches.lock()
+            && let Some(entry) = b.get_mut(&batch)
+        {
+            entry.remaining = entry.remaining.saturating_sub(1);
+            if entry.remaining == 0 {
+                b.remove(&batch);
+            }
+        }
+    }
+
+    fn batch_of(&self, id: u64) -> Option<u64> {
+        self.transfers.lock().ok()?.get(&id).map(|e| e.batch)
+    }
+
+    /// The batch's "apply to all" answer, else the handle's policy.
+    fn policy_for(&self, id: u64) -> ConflictPolicy {
+        let sticky = self
+            .batch_of(id)
+            .and_then(|batch| self.batches.lock().ok()?.get(&batch).and_then(|b| b.choice));
+        sticky.map_or_else(
+            || ConflictPolicy::from_u8(self.policy.load(Ordering::Relaxed)),
+            ConflictPolicy::from,
+        )
+    }
+
+    fn remember(&self, id: u64, choice: ConflictChoice) {
+        if let Some(batch) = self.batch_of(id)
+            && let Ok(mut b) = self.batches.lock()
+            && let Some(entry) = b.get_mut(&batch)
+        {
+            entry.choice = Some(choice);
+        }
+    }
+}
+
+/// An FTP or FTPS login for [`Files::start_ftp`]: where, how it is protected, and who signs in. The credentials stay
+/// in memory (zeroed on drop) so a broken connection can log in again on the next operation.
+#[derive(Debug)]
+pub struct FtpSource {
+    pub config: myxterm_ftp::Config,
+    pub credentials: myxterm_ftp::Credentials,
+}
+
+/// How the worker reaches the server.
+enum Transport {
+    /// Through the terminal's OpenSSH master connection (system ssh tabs).
+    Ssh(Remote),
+    /// New channels on the built-in engine's connection (built-in-engine tabs).
+    Channels(Arc<dyn Channels>),
+    /// An FTP/FTPS login of its own (no SSH, no helper commands).
+    Ftp(Box<FtpSource>),
+    /// A local `sftp-server` binary on stdio (unit tests only: no SSH, no network).
+    #[cfg(test)]
+    Local(PathBuf),
+}
+
+/// Engine switches; production uses [`Options::default`]. Tests turn features off to simulate older servers and inject
+/// failures into single steps.
+#[derive(Debug, Clone, Copy)]
+struct Options {
+    /// Use `posix-rename@openssh.com` when the server offers it.
+    posix_rename: bool,
+    /// Use `hardlink@openssh.com` for no-clobber commits when the server offers it.
+    hardlink: bool,
+    #[cfg(test)]
+    fail: Fail,
+}
+
+/// Test-only fault injection in the replace fallback (M2).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Fail {
+    /// Renaming the new file onto the target fails.
+    second_rename: bool,
+    /// Putting the old file back fails too.
+    restore: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            posix_rename: true,
+            hardlink: true,
+            #[cfg(test)]
+            fail: Fail::default(),
+        }
+    }
+}
+
+/// Handle owned by the UI. Dropping it stops the worker, any running transfer (its partial file is removed) and the
+/// `ssh` child.
+pub struct Files {
+    tx: mpsc::UnboundedSender<Request>,
+    control: Arc<Control>,
+}
+
+const SFTP_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upload pipelining: writes in flight per file. 64 x 32 KiB = 2 MiB, the receive window OpenSSH gives a session
+/// channel, so an upload fills the link at any RTT the window allows (16, the library default, capped uploads at
+/// 512 KiB per round trip: about 10 MiB/s at 50 ms). 32 KiB writes are what every SFTP server must accept.
+const SFTP_WRITES_IN_FLIGHT: usize = 64;
+/// Reads in flight per file, as OpenSSH's own client keeps (F-PERF-6). Servers without `limits@openssh.com` (older
+/// OpenSSH, most network gear, many non-OpenSSH servers) answer 32 KiB reads: 64 x 32 KiB = 2 MiB fills the window
+/// at any RTT, where 16 capped downloads at 512 KiB per round trip (about 10 MiB/s at 50 ms). With 255 KiB reads the
+/// 2 MiB SSH window still bounds what is on the wire; replies that arrived but are not yet written to disk are bounded
+/// by 64 x 255 KiB = 16 MiB for the one running transfer (they pile up only when the local disk is slower than the
+/// link). russh-sftp fixes this count when the session starts, before the read size is known, so it can't follow the
+/// negotiated read length (`clamp(window / read_len, 16, 64)` needs an API russh-sftp 4.0 doesn't have).
+const SFTP_READS_IN_FLIGHT: usize = 64;
+
+/// How long one SFTP request may wait for its reply while no transfer runs (listing, stat, mkdir …).
+pub(crate) const SFTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same while a transfer runs. The SFTP layer starts a request's clock when the request enters the stream, so a
+/// request waits for everything queued ahead of it: up to 64 reads of 255 KiB (16 MiB) or 64 writes of 32 KiB (plus
+/// what the SSH channel buffers). On a 200 kbit/s link that is far more than 30 s although bytes move all the time; a
+/// fixed 30 s failed such transfers with "Timeout". The long limit keeps links down to about 7 KB/s working with 16 MiB
+/// queued; a peer that really stopped is caught by the transfer's own stall check (`STALL_TIMEOUT`) instead.
+pub(crate) const SFTP_TRANSFER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2400);
+/// How long an upload may wait for the server to confirm its last writes. Writes in flight are still 64 x 32 KiB
+/// (2 MiB), so this keeps the limit the request timeout had before reads went to 64 (FLOW_CONTROL_R2 S2).
+const SFTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// A transfer fails when one read or write of its data moves no byte for this long (an SFTP read completes per data
+/// packet of up to 255 KiB, so links below about 2 KB/s read as stalled; [`Files::set_stall_timeout`]).
+/// How long removing an upload's temporary file after a failure or cancel may take before the queue moves on.
+const CLEANUP_WAIT: Duration = Duration::from_secs(10);
+const STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn sftp_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_writes: SFTP_WRITES_IN_FLIGHT,
+        max_concurrent_reads: SFTP_READS_IN_FLIGHT,
+        max_write_packet_len: 32 * 1024,
+        ..russh_sftp::client::Config::default()
+    }
+}
+const MASTER_WAIT: Duration = Duration::from_secs(120);
+/// The longest pause between two checks of the terminal's master while waiting for its sign-in.
+const MASTER_CHECK_MAX: Duration = Duration::from_secs(2);
+const CHUNK: usize = 256 * 1024;
+/// Hard cap on queued transfers (bounded queues, ENGINEERING_RULES §4). More are reported as failed, never dropped silently.
+pub const MAX_QUEUED_TRANSFERS: usize = 1000;
+
+/// Why a transfer stopped early.
+#[derive(Debug)]
+enum Stop {
+    Cancelled,
+    /// The target existed and was kept; nothing was written.
+    Skipped(String),
+    /// The policy is Ask and the user hasn't answered: an [`Event::Conflict`] was sent and the transfer waits aside
+    /// so the rest of the queue keeps moving (M7). Nothing has been committed.
+    Park((u64, Option<u32>)),
+    Failed(String),
+    /// Failed, and the temporary file must be kept (it may be the only copy of the data; the message says where).
+    FailedKeep(String),
+    /// Only an explicitly chosen in-place write could upload this (R1 B6); nothing was written.
+    NeedsDirect {
+        target: String,
+        reason: String,
+    },
+    /// An edit upload sent an [`Event::EditQuestion`] about this and waits aside for [`Files::answer_edit`]. Nothing
+    /// has been committed.
+    Ask(Box<EditShown>),
+}
+
+impl From<String> for Stop {
+    fn from(s: String) -> Stop {
+        Stop::Failed(s)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(s: &str) -> Stop {
+        Stop::Failed(s.to_string())
+    }
+}
+
+impl Files {
+    /// Runs the engine over an FTP or FTPS login (PROTO-006). `label` names the host in messages. The integrity
+    /// rules are the same as for SFTP where FTP allows; where it doesn't, the results say so
+    /// ([`Verified::ByName`], [`Commit::Rename`], [`Event::NeedsDirectWrite`]).
+    pub fn start_ftp(
+        source: FtpSource,
+        label: impl Into<String>,
+        notify: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Files {
+        Files::spawn(
+            Transport::Ftp(Box::new(source)),
+            label.into(),
+            Options::default(),
+            notify,
+        )
+    }
+
+    pub fn start(remote: Remote, notify: impl Fn(Event) + Send + Sync + 'static) -> Files {
+        let label = remote.label.clone();
+        Files::spawn(Transport::Ssh(remote), label, Options::default(), notify)
+    }
+
+    /// Runs the engine over channels of a connection the caller already signed in (the built-in SSH engine). `label`
+    /// names the bound host in messages, e.g. `alice@db01:22`.
+    pub fn start_on(
+        channels: Arc<dyn Channels>,
+        label: impl Into<String>,
+        notify: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Files {
+        Files::spawn(
+            Transport::Channels(channels),
+            label.into(),
+            Options::default(),
+            notify,
+        )
+    }
+
+    fn spawn(
+        transport: Transport,
+        label: String,
+        options: Options,
+        notify: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Files {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let control = Arc::new(Control::default());
+        let worker_control = control.clone();
+        std::thread::Builder::new()
+            .name(format!("files {label}"))
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        notify(Event::Unavailable {
+                            reason: format!("runtime: {e}"),
+                        });
+                        return;
+                    }
+                };
+                rt.block_on(worker(transport, options, rx, &notify, &worker_control));
+            })
+            .ok();
+        Files { tx, control }
+    }
+
+    /// Asks where the terminal on this connection is (answered with [`Event::TermFolder`]). For shells that send no
+    /// OSC 7: reads the foreground program's folder from `/proc` on the server with a constant command on its own
+    /// channel. Nothing is typed into the terminal. At most one probe is queued; extra calls are dropped.
+    pub fn probe_terminal_folder(&self) {
+        let _ = self.tx.send(Request::TermFolder);
+    }
+
+    pub fn list(&self, path: impl Into<String>, generation: u64) {
+        let _ = self.tx.send(Request::List {
+            path: path.into(),
+            generation,
+        });
+    }
+
+    /// Creates folder `name` (a single name, never a path or `..`) in `dir`, then sends a fresh `Listing` of `dir`
+    /// for `generation`. A failure is reported as `OperationFailed`; the listing still follows.
+    pub fn mkdir(&self, dir: impl Into<String>, name: impl Into<String>, generation: u64) {
+        let _ = self.tx.send(Request::MakeDir {
+            dir: dir.into(),
+            name: name.into(),
+            generation,
+        });
+    }
+
+    /// Runs a file operation in `dir`, then sends a fresh `Listing` of `dir` for `generation`; a failure is reported
+    /// as `OperationFailed` first.
+    pub fn operate(&self, dir: impl Into<String>, op: Op, generation: u64) {
+        let _ = self.tx.send(Request::Op {
+            dir: dir.into(),
+            op,
+            generation,
+        });
+    }
+
+    /// Counts what deleting `names` in `dir` would remove; answered by `Event::Counted` for `generation`.
+    pub fn count(&self, dir: impl Into<String>, names: Vec<String>, generation: u64) {
+        let _ = self.tx.send(Request::Count {
+            dir: dir.into(),
+            names,
+            generation,
+        });
+    }
+
+    fn next_id(&self, batch: u64) -> u64 {
+        let id = self.control.fresh_id();
+        self.control.register(id, batch);
+        id
+    }
+
+    fn next_batch(&self) -> u64 {
+        self.control.fresh_id()
+    }
+
+    pub fn download(&self, remote: impl Into<String>, local_dir: PathBuf) -> u64 {
+        self.download_batch(vec![remote.into()], local_dir)[0]
+    }
+
+    /// Downloads several remote files or folders into `local_dir` as one batch (one "apply to all" scope). Returns
+    /// their ids. A folder is copied with everything below it (links are never followed) and ends with
+    /// [`Event::FolderDone`] instead of [`Event::TransferDone`].
+    pub fn download_batch(&self, remotes: Vec<String>, local_dir: PathBuf) -> Vec<u64> {
+        self.download_batch_as(remotes, local_dir, Mode::Copy)
+    }
+
+    /// [`Files::download_batch`], copying or moving.
+    pub fn download_batch_as(
+        &self,
+        remotes: Vec<String>,
+        local_dir: PathBuf,
+        mode: Mode,
+    ) -> Vec<u64> {
+        self.download_batch_with(remotes, local_dir, mode, ExistingFolder::Merge)
+    }
+
+    /// [`Files::download_batch_as`], choosing what a folder does when a folder of its name is already in
+    /// `local_dir` ([`ExistingFolder`]).
+    pub fn download_batch_with(
+        &self,
+        remotes: Vec<String>,
+        local_dir: PathBuf,
+        mode: Mode,
+        existing: ExistingFolder,
+    ) -> Vec<u64> {
+        let batch = self.next_batch();
+        remotes
+            .into_iter()
+            .map(|remote| self.download_in(batch, remote, local_dir.clone(), mode, existing))
+            .collect()
+    }
+
+    /// A new batch (one "apply to all" scope) for downloads whose destinations arrive one by one, as a drag out to
+    /// Finder asks for each dropped item separately (SFTP-108). Pass it to [`Files::download_in`].
+    pub fn begin_batch(&self) -> u64 {
+        self.next_batch()
+    }
+
+    /// Downloads one remote file or folder into `local_dir` as part of `batch` (from [`Files::begin_batch`]): the
+    /// same transfer as [`Files::download_batch_with`] (temporary file, verify, no-replace commit, conflict policy),
+    /// sharing the batch's "apply to all". Returns its id.
+    pub fn download_in(
+        &self,
+        batch: u64,
+        remote: impl Into<String>,
+        local_dir: PathBuf,
+        mode: Mode,
+        existing: ExistingFolder,
+    ) -> u64 {
+        let id = self.next_id(batch);
+        let _ = self.tx.send(Request::Transfer(TransferRequest::Download {
+            id,
+            remote: remote.into(),
+            local_dir,
+            answer: None,
+            mode,
+            folder: None,
+            existing,
+        }));
+        id
+    }
+
+    pub fn upload(&self, local: PathBuf, remote_dir: impl Into<String>) -> u64 {
+        self.upload_batch(vec![local], remote_dir)[0]
+    }
+
+    /// Uploads several local files or folders into `remote_dir` as one batch (one "apply to all" scope). Returns
+    /// their ids. Folders are copied as [`Files::download_batch`] copies them.
+    pub fn upload_batch(&self, locals: Vec<PathBuf>, remote_dir: impl Into<String>) -> Vec<u64> {
+        self.upload_batch_as(locals, remote_dir, Mode::Copy)
+    }
+
+    /// [`Files::upload_batch`], copying or moving.
+    pub fn upload_batch_as(
+        &self,
+        locals: Vec<PathBuf>,
+        remote_dir: impl Into<String>,
+        mode: Mode,
+    ) -> Vec<u64> {
+        let remote_dir = remote_dir.into();
+        let batch = self.next_batch();
+        locals
+            .into_iter()
+            .map(|local| {
+                let id = self.next_id(batch);
+                let _ = self.tx.send(Request::Transfer(TransferRequest::Upload {
+                    id,
+                    local,
+                    remote_dir: remote_dir.clone(),
+                    answer: None,
+                    mode,
+                    folder: None,
+                    direct: false,
+                }));
+                id
+            })
+            .collect()
+    }
+
+    /// Uploads one local **file** straight onto its final name in `remote_dir`, without a temporary file: only after
+    /// the user explicitly chose it in answer to [`Event::NeedsDirectWrite`] (R1 B6). The conflict policy still
+    /// applies to an existing file. Reported as [`Commit::Direct`]; if it fails or is cancelled half-way, the file on
+    /// the server may be incomplete and the message says so. Back ends that can always use a temporary file (SFTP)
+    /// refuse it.
+    pub fn upload_direct(&self, local: PathBuf, remote_dir: impl Into<String>) -> u64 {
+        let id = self.next_id(self.next_batch());
+        let _ = self.tx.send(Request::Transfer(TransferRequest::Upload {
+            id,
+            local,
+            remote_dir: remote_dir.into(),
+            answer: None,
+            mode: Mode::Copy,
+            folder: None,
+            direct: true,
+        }));
+        id
+    }
+
+    /// Copies one regular remote file to exactly `local_file` for editing in a local editor (SFTP-006). `local_file`
+    /// must not exist: it is created exclusively, mode 0600 on Unix (never the remote mode). A link is resolved and
+    /// the canonical path reported, folders and special files are refused, and so are files over [`MAX_EDIT_BYTES`]
+    /// (by the size when opened and by the bytes that arrive). Ends with [`Event::EditDownloaded`] carrying the
+    /// [`EditBaseline`], or `TransferFailed` (the local file is then removed). FTP and SCP refuse it.
+    pub fn download_edit(&self, remote_path: impl Into<String>, local_file: PathBuf) -> u64 {
+        let id = self.next_id(self.next_batch());
+        let _ = self
+            .tx
+            .send(Request::Transfer(TransferRequest::EditDownload {
+                id,
+                remote: remote_path.into(),
+                local_file,
+            }));
+        id
+    }
+
+    /// Saves the edited local copy `local_file` back onto `baseline.path` (never onto a name taken from the local file).
+    /// Ignores the conflict policy and "apply to all" answers: whenever the server's file is not the baseline any more
+    /// (changed, missing, a link or resolving elsewhere now) or its owner would change, it asks with
+    /// [`Event::EditQuestion`] and waits for [`Files::answer_edit`]. Written through a temporary file and a checked
+    /// rename, from a snapshot of the local copy; ends with [`Event::EditUploaded`] (the new baseline),
+    /// `TransferSkipped` (answered "keep"), `TransferFailed` or `TransferCancelled`. The local copy is never changed.
+    /// FTP and SCP refuse it (no checked replace there).
+    pub fn upload_edit(&self, local_file: PathBuf, baseline: EditBaseline) -> u64 {
+        let id = self.next_id(self.next_batch());
+        let _ = self.tx.send(Request::Transfer(TransferRequest::EditUpload {
+            id,
+            local: local_file,
+            baseline: Box::new(baseline),
+            approvals: EditApprovals::default(),
+        }));
+        id
+    }
+
+    /// Answers [`Event::EditQuestion`] for `id`. [`EditAnswer::Proceed`] goes on only while the server still shows
+    /// what the question showed (else it asks again) and is ignored for [`EditQuestionKind::Retargeted`];
+    /// [`EditAnswer::Keep`] ends the transfer with nothing written. Unknown ids, and ids of ordinary conflicts, are
+    /// ignored.
+    pub fn answer_edit(&self, id: u64, answer: EditAnswer) {
+        let _ = self.tx.send(Request::Answer(Answer::Edit { id, answer }));
+    }
+
+    /// Cancels a queued or running transfer (or one waiting on a conflict): it ends with `TransferCancelled` and
+    /// leaves no partial file. A transfer that already finished is unaffected.
+    pub fn cancel(&self, id: u64) {
+        self.control.cancel(id);
+        let _ = self.tx.send(Request::Answer(Answer::Cancel(id)));
+    }
+
+    /// Answers [`Event::Conflict`] for `id`: the parked transfer runs again with this answer. `apply_all` = use the
+    /// same answer for the rest of its batch, including other questions of the batch already waiting. Unknown or
+    /// already answered ids are ignored.
+    pub fn resolve(&self, id: u64, choice: ConflictChoice, apply_all: bool) {
+        let _ = self.tx.send(Request::Answer(Answer::Resolve {
+            id,
+            choice,
+            apply_all,
+        }));
+    }
+
+    /// The policy for conflicts not covered by an "apply to all" answer (default: Ask).
+    pub fn set_conflict_policy(&self, policy: ConflictPolicy) {
+        self.control.policy.store(policy.to_u8(), Ordering::Relaxed);
+    }
+
+    /// How long one read or write of a running transfer may move no byte before the transfer fails ("no data moved
+    /// for N s while sending to the server"). Default 120 s; tests shorten it.
+    #[doc(hidden)]
+    pub fn set_stall_timeout(&self, limit: Duration) {
+        self.control
+            .stall_ms
+            .store(limit.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    /// Also verify transfers by SHA-256 on both sides (the remote side runs `sha256sum`/`shasum -a 256` through the
+    /// terminal's connection; servers that only allow SFTP fall back to size + mtime, labelled "size verified").
+    /// Applies to transfers that start after the call.
+    pub fn set_checksum(&self, on: bool) {
+        self.control.checksum.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether downloaded files keep the server's modification time (the default) or get the time of the download
+    /// (issue #434). Applies to files that finish after the call.
+    pub fn set_keep_dates(&self, on: bool) {
+        self.control.keep_dates.store(on, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn kill_transport(&self) {
+        let _ = self.tx.send(Request::KillTransport);
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.control.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+fn ssh(remote: &Remote, extra: &[&str]) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("/usr/bin/ssh");
+    c.args(&remote.options)
+        // Never authenticate here: reuse the terminal's master or fail. No second prompt, ever.
+        .args(["-o", "ControlMaster=no", "-o", "BatchMode=yes"])
+        .args(extra)
+        .arg("--")
+        .arg(&remote.destination)
+        // Never inherit a Bitwarden session key from MyXterm's launch environment (VAULT-102 F10).
+        .env_remove("BW_SESSION")
+        .kill_on_drop(true);
+    c
+}
+
+/// The terminal's ControlMaster socket, fully expanded: from the options when they name it literally, else from
+/// `ssh -G` (one run, bounded). `None` when it can't be known (then every check runs `ssh -O check`).
+async fn control_socket(remote: &Remote) -> Option<PathBuf> {
+    let usable =
+        |p: &str| (!p.contains('%') && Path::new(p).is_absolute()).then(|| PathBuf::from(p));
+    // OpenSSH keeps the first value given for an option.
+    let given = remote
+        .options
+        .iter()
+        .find_map(|o| o.strip_prefix("ControlPath="))?;
+    if let Some(p) = usable(given) {
+        return Some(p);
+    }
+    let mut c = ssh(remote, &["-G"]);
+    c.stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(5), c.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("controlpath "))
+        .and_then(usable)
+}
+
+/// Whether the terminal's master is up. OpenSSH creates the control socket only after signing in, so a known socket
+/// path that doesn't exist answers "no" without starting `ssh` (F-PERF-7).
+async fn master_ready(remote: &Remote, socket: Option<&Path>) -> bool {
+    if let Some(p) = socket
+        && matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let mut c = ssh(remote, &["-O", "check"]);
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    matches!(c.status().await, Ok(s) if s.success())
+}
+
+/// What carries the SFTP session, and how its end shows.
+enum Link {
+    /// The `ssh -s sftp` child (or the test `sftp-server`): its exit is the end. Boxed: a process handle is
+    /// 272 bytes on Windows (clippy `large_enum_variant`).
+    Child(Box<tokio::process::Child>),
+    /// A channel on the built-in engine's connection: the connection ending, or the SFTP channel alone closing.
+    Stream {
+        closed: BoxFuture<'static, String>,
+        eof: tokio::sync::oneshot::Receiver<()>,
+    },
+    /// Nothing to watch (FTP: an idle connection is not polled, M12; a dropped one is noticed on the next operation).
+    Never,
+}
+
+impl Link {
+    /// Resolves with a reason when the transport has ended. Cancel-safe: called again on every request loop turn.
+    async fn ended(&mut self) -> String {
+        match self {
+            Link::Child(child) => match child.wait().await {
+                Ok(s) if s.success() => "the SSH connection ended".to_string(),
+                Ok(s) => format!("the SSH connection ended ({s})"),
+                Err(e) => format!("the SSH connection ended ({e})"),
+            },
+            Link::Stream { closed, eof } => tokio::select! {
+                reason = closed => format!("the SSH connection ended ({reason})"),
+                _ = eof => "the SFTP channel closed; the terminal keeps working".to_string(),
+            },
+            Link::Never => std::future::pending().await,
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        if let Link::Child(child) = self {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+/// The SFTP byte stream as lent to `russh_sftp` (issue #348): [`Lent::take_back`] gets it back, after which the client
+/// sees end of stream, so a channel the server answered with something other than SFTP is never closed by MyXterm.
+#[derive(Clone)]
+struct Lent(Arc<Mutex<Option<Box<dyn SftpIo>>>>);
+
+impl Lent {
+    fn new(io: Box<dyn SftpIo>) -> Lent {
+        Lent(Arc::new(Mutex::new(Some(io))))
+    }
+
+    fn take_back(&self) -> Option<Box<dyn SftpIo>> {
+        self.0.lock().ok()?.take()
+    }
+
+    fn with<T>(
+        &self,
+        gone: T,
+        f: impl FnOnce(std::pin::Pin<&mut (dyn SftpIo + 'static)>) -> std::task::Poll<T>,
+    ) -> std::task::Poll<T> {
+        match self.0.lock() {
+            Ok(mut g) => match g.as_mut() {
+                Some(io) => f(std::pin::Pin::new(&mut **io)),
+                None => std::task::Poll::Ready(gone),
+            },
+            Err(_) => std::task::Poll::Ready(gone),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Lent {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.with(Ok(()), |io| io.poll_read(cx, buf))
+    }
+}
+
+impl tokio::io::AsyncWrite for Lent {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.with(Err(std::io::ErrorKind::BrokenPipe.into()), |io| {
+            io.poll_write(cx, buf)
+        })
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.with(Ok(()), |io| io.poll_flush(cx))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.with(Ok(()), |io| io.poll_shutdown(cx))
+    }
+}
+
+/// Reports end of stream, a read or write error, or the stream being dropped (the SFTP client stopped) once, so a
+/// channel that closes by itself is noticed even while no request is running.
+struct Watched {
+    inner: Box<dyn SftpIo>,
+    eof: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncRead for Watched {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let want = buf.remaining() > 0;
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let ended = match &r {
+            std::task::Poll::Ready(Ok(())) => want && buf.filled().len() == before,
+            std::task::Poll::Ready(Err(_)) => true,
+            std::task::Poll::Pending => false,
+        };
+        if ended {
+            self.ended();
+        }
+        r
+    }
+}
+
+impl Watched {
+    /// The stream is over: tell the link (once).
+    fn ended(&mut self) {
+        if let Some(tx) = self.eof.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Watched {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Err(_))) {
+            self.ended();
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(r, std::task::Poll::Ready(Err(_))) {
+            self.ended();
+        }
+        r
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A child's stdio as one stream; the child lives (and is killed on drop) with it. Shutting down the write side
+/// closes the child's stdin (end of input), which a pipe's own shutdown doesn't do.
+pub(crate) struct ChildIo {
+    _child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+    stdin: Option<tokio::process::ChildStdin>,
+}
+
+impl ChildIo {
+    fn spawn(mut cmd: tokio::process::Command) -> Result<ChildIo, String> {
+        let child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        ChildIo::from_child(child)
+    }
+
+    pub(crate) fn from_child(mut child: tokio::process::Child) -> Result<ChildIo, String> {
+        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            return Err("no stdio from the child".into());
+        };
+        Ok(ChildIo {
+            _child: child,
+            stdout,
+            stdin: Some(stdin),
+        })
+    }
+}
+
+impl tokio::io::AsyncRead for ChildIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ChildIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.stdin.as_mut() {
+            Some(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            None => std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.stdin.as_mut() {
+            Some(w) => std::pin::Pin::new(w).poll_flush(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(w) = self.stdin.as_mut() {
+            std::task::ready!(std::pin::Pin::new(w).poll_flush(cx))?;
+        }
+        self.stdin = None; // dropped: the child reads end of input
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// SCP mode's exec channels (SFTP-002), always on the terminal's own connection: a new channel on the built-in
+/// engine's connection, or (system OpenSSH) `ssh -T … -- <dest> <command>` through the terminal's control master with
+/// `ControlMaster=no` and `BatchMode=yes`, so it never signs in again. The protocol is spoken by our own code in both
+/// cases (not the local `scp` binary), so remote replies get the same strict parsing whichever engine the tab uses.
+impl scp::Opener for Transport {
+    fn open(&self, command: String) -> scp::OpenFuture<'_> {
+        Box::pin(async move {
+            match self {
+                Transport::Channels(ch) => ch.open_exec(command).await,
+                Transport::Ssh(remote) => {
+                    // Only through the terminal's live master: with the socket gone, ssh would fall back to a new
+                    // direct connection (a second sign-in, maybe as someone else). Refuse instead (review R1 S3).
+                    if !master_ready(remote, None).await {
+                        return Err(
+                            "the terminal's SSH connection has ended; SCP never signs in on its own".into(),
+                        );
+                    }
+                    let mut c = ssh(
+                        remote,
+                        &[
+                            "-T",
+                            "-a",
+                            "-x",
+                            "-o",
+                            "ClearAllForwardings=yes",
+                            "-o",
+                            "RemoteCommand=none",
+                        ],
+                    );
+                    // One argument after the destination: ssh sends it as the command string, unchanged.
+                    c.arg(command);
+                    Ok(Box::new(ChildIo::spawn(c)?) as Box<dyn SftpIo>)
+                }
+                Transport::Ftp(_) => Err("an FTP login can't run SCP".into()),
+                #[cfg(test)]
+                Transport::Local(_) => {
+                    // Tests: the command goes through a real POSIX shell and the machine's own `scp`.
+                    let mut c = tokio::process::Command::new("/bin/sh");
+                    c.arg("-c").arg(command);
+                    Ok(Box::new(ChildIo::spawn(c)?) as Box<dyn SftpIo>)
+                }
+            }
+        })
+    }
+}
+
+/// Why [`open_transport`] gave no SFTP stream.
+enum Unopened {
+    /// Already reported (not signed in, tab closed, couldn't start ssh …): nothing more to do.
+    Reported,
+    /// The server has no SFTP subsystem or refused it: SCP mode may still work.
+    NoSftp(String),
+}
+
+/// Waits until the terminal's connection is signed in, then opens the SFTP byte stream on it: the `ssh -s sftp` child
+/// through the master, or a new subsystem channel on the built-in engine's connection.
+async fn open_transport(
+    transport: &Transport,
+    rx: &mpsc::UnboundedReceiver<Request>,
+    notify: &(dyn Fn(Event) + Send + Sync),
+) -> Result<(Link, Box<dyn SftpIo>), Unopened> {
+    let mut cmd = match transport {
+        Transport::Ssh(remote) => {
+            // 1. Wait for the terminal's connection to be signed in (the user may be typing a password or OTP now).
+            let started = std::time::Instant::now();
+            let mut announced = false;
+            let socket = control_socket(remote).await;
+            // 250 ms doubling to 2 s: quick right after the terminal signs in, a few checks a minute later (F-PERF-7).
+            let mut delay = Duration::from_millis(250);
+            while !master_ready(remote, socket.as_deref()).await {
+                if !announced {
+                    notify(Event::Waiting);
+                    announced = true;
+                }
+                if started.elapsed() > MASTER_WAIT {
+                    notify(Event::Unavailable {
+                        reason: "the terminal's SSH connection isn't signed in (or has ended)"
+                            .into(),
+                    });
+                    return Err(Unopened::Reported);
+                }
+                if rx.is_closed() {
+                    return Err(Unopened::Reported);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MASTER_CHECK_MAX);
+            }
+            // 2. Open the SFTP subsystem through the master connection.
+            let mut c = ssh(remote, &["-T", "-s"]);
+            c.arg("sftp");
+            c
+        }
+        Transport::Channels(ch) => {
+            // The tab's own connection: wait for its sign-in and shell (no polling: the provider wakes us).
+            if !ch.is_ready() {
+                notify(Event::Waiting);
+            }
+            if let Err(reason) = ch.ready().await {
+                notify(Event::Unavailable { reason });
+                return Err(Unopened::Reported);
+            }
+            return match ch.open_sftp().await {
+                Ok(stream) => {
+                    let (tx, eof) = tokio::sync::oneshot::channel();
+                    let link = Link::Stream {
+                        closed: ch.closed(),
+                        eof,
+                    };
+                    let watched: Box<dyn SftpIo> = Box::new(Watched {
+                        inner: stream,
+                        eof: Some(tx),
+                    });
+                    Ok((link, watched))
+                }
+                Err(OpenError::NoSftp(reason)) => Err(Unopened::NoSftp(reason)),
+                Err(OpenError::Failed(reason)) => {
+                    notify(Event::Unavailable {
+                        reason: format!(
+                            "couldn't open SFTP ({reason}); the terminal keeps working"
+                        ),
+                    });
+                    Err(Unopened::Reported)
+                }
+            };
+        }
+        Transport::Ftp(_) => {
+            notify(Event::Unavailable {
+                reason: "an FTP login has no SFTP subsystem".into(),
+            });
+            return Err(Unopened::Reported);
+        }
+        #[cfg(test)]
+        Transport::Local(server) => {
+            let mut c = tokio::process::Command::new(server);
+            c.kill_on_drop(true);
+            c
+        }
+    };
+    let mut child = match cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            notify(Event::Unavailable {
+                reason: format!("couldn't start ssh: {e}"),
+            });
+            return Err(Unopened::Reported);
+        }
+    };
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        notify(Event::Unavailable {
+            reason: "no stdio from ssh".into(),
+        });
+        return Err(Unopened::Reported);
+    };
+    Ok((
+        Link::Child(Box::new(child)),
+        Box::new(tokio::io::join(stdout, stdin)),
+    ))
+}
+
+async fn worker(
+    transport: Transport,
+    options: Options,
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    notify: &(dyn Fn(Event) + Send + Sync),
+    control: &Control,
+) {
+    let transport = match transport {
+        Transport::Ftp(source) => return ftp_worker(*source, options, rx, notify, control).await,
+        t => t,
+    };
+    let (mut link, stream) = match open_transport(&transport, &rx, notify).await {
+        Ok(opened) => opened,
+        Err(Unopened::Reported) => return,
+        Err(Unopened::NoSftp(reason)) => {
+            return scp_worker(&transport, options, rx, notify, control, reason).await;
+        }
+    };
+    // Issue #348: the stream is lent to the SFTP client so it can be taken back if the server doesn't speak SFTP.
+    let slot = Lent::new(stream);
+    let failed = match tokio::time::timeout(
+        SFTP_INIT_TIMEOUT,
+        SftpSession::new_with_config(slot.clone(), sftp_config()),
+    )
+    .await
+    {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(format!(
+            "this server doesn't offer SFTP ({e}); the terminal keeps working"
+        )),
+        Err(_) => Err(
+            "SFTP didn't answer within 5 s (no SFTP subsystem?); the terminal keeps working".into(),
+        ),
+    };
+    let sftp = match failed {
+        Ok(s) => {
+            // BUG-170: from here on only the SFTP client holds the stream. It stops both halves when either one
+            // fails, and a write that fails first ends the read half before it sees an end of stream; dropping the
+            // last holder is then what tells `link.ended()` (an extra holder here kept the channel "alive" forever).
+            drop(slot);
+            s
+        }
+        Err(reason) => {
+            // Issue #348: a switch or router that accepted the `sftp` request but answers with its CLI (or
+            // nothing) may end the whole SSH connection, the terminal's included, when that channel is closed. So the
+            // channel (system ssh: its `ssh -s sftp` client) stays open, unused, until Files stops with the tab.
+            let parked = (slot.take_back(), link);
+            scp_worker(&transport, options, rx, notify, control, reason).await;
+            drop(parked);
+            return;
+        }
+    };
+    sftp.set_timeout(SFTP_REQUEST_TIMEOUT.as_secs());
+    let fs = sftp::SftpFs::new(&sftp, &transport);
+    let home = fs.canonicalize(".").await.unwrap_or_else(|_| "/".into());
+    notify(Event::Ready { home });
+    serve(
+        &fs,
+        options,
+        &mut rx,
+        notify,
+        control,
+        &mut link,
+        Commands::WithHostname(&transport),
+    )
+    .await;
+    fs.close().await;
+    link.shutdown().await;
+}
+
+/// SCP mode (SFTP-002): the server refused SFTP (not the sign-in: that never gets here). Says so ([`Event::NoSftp`],
+/// then [`Event::ScpMode`]) and serves single-file transfers over SCP on separate exec channels with the same
+/// integrity layer. Each transfer is its own channel, so nothing here can reach the terminal's shell channel.
+async fn scp_worker(
+    transport: &Transport,
+    options: Options,
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    notify: &(dyn Fn(Event) + Send + Sync),
+    control: &Control,
+    reason: String,
+) {
+    notify(Event::NoSftp {
+        reason: reason.clone(),
+    });
+    notify(Event::ScpMode { reason });
+    let windows = match transport {
+        Transport::Channels(ch) => ch
+            .server_software()
+            .is_some_and(|id| id.to_ascii_lowercase().contains("windows")),
+        // System OpenSSH: the control master doesn't tell; paths are quoted for POSIX shells (ADR-0011).
+        _ => false,
+    };
+    let fs = scp::ScpFs::new(transport);
+    let fs = if windows { fs.windows_server() } else { fs };
+    // Built-in engine: the connection ending ends SCP mode too. There is no SFTP channel whose end to watch, so the
+    // channel-end signal is held open for as long as this runs. System ssh: noticed on the next transfer.
+    let (keep_open, eof) = tokio::sync::oneshot::channel::<()>();
+    let mut link = match transport {
+        Transport::Channels(ch) => Link::Stream {
+            closed: ch.closed(),
+            eof,
+        },
+        _ => Link::Never,
+    };
+    serve(
+        &fs,
+        options,
+        &mut rx,
+        notify,
+        control,
+        &mut link,
+        Commands::Run(transport),
+    )
+    .await;
+    drop(keep_open);
+}
+
+/// The FTP/FTPS worker: one login (FTP_COMMANDER_R1 step 3), then the same request loop and integrity layer.
+async fn ftp_worker(
+    source: FtpSource,
+    options: Options,
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    notify: &(dyn Fn(Event) + Send + Sync),
+    control: &Control,
+) {
+    let fs = match ftp::FtpFs::connect(source).await {
+        Ok(fs) => fs,
+        Err(reason) => {
+            notify(Event::Unavailable { reason });
+            return;
+        }
+    };
+    notify(Event::Ready {
+        home: fs.home().to_string(),
+    });
+    let mut link = Link::Never;
+    serve(
+        &fs,
+        options,
+        &mut rx,
+        notify,
+        control,
+        &mut link,
+        Commands::None,
+    )
+    .await;
+    fs.close().await;
+}
+
+/// Step 3: serves requests on back end `fs` until the UI drops the handle or the connection ends. Transfers run in their
+/// own FIFO loop on the same task, so browsing never waits behind a large download. `commands` says what may run on the
+/// server: `hostname` once (sent as [`Event::RemoteHost`] when it resolves to a name) and terminal-folder probes.
+async fn serve<F: RemoteFs>(
+    fs: &F,
+    options: Options,
+    rx: &mut mpsc::UnboundedReceiver<Request>,
+    notify: &(dyn Fn(Event) + Send + Sync),
+    control: &Control,
+    link: &mut Link,
+    commands: Commands<'_>,
+) {
+    let host = async {
+        match commands {
+            Commands::WithHostname(t) => remote_hostname(t).await,
+            _ => None,
+        }
+    };
+    let commands = match commands {
+        Commands::None => None,
+        Commands::Run(t) | Commands::WithHostname(t) => Some(t),
+    };
+    let (queue_tx, queue_rx) = mpsc::channel::<TransferRequest>(MAX_QUEUED_TRANSFERS);
+    // Terminal-folder probes: one running and one waiting at most (a burst of Enter presses needs one answer).
+    let (probe_tx, mut probe_rx) = mpsc::channel::<()>(1);
+    // Answers and cancels for parked transfers; bounded by the queue cap too (one answer per parked transfer is useful,
+    // extras are dropped).
+    let (answer_tx, answer_rx) = mpsc::channel::<Answer>(MAX_QUEUED_TRANSFERS);
+    let ended = std::cell::Cell::new(false);
+    let (stop_host, host_stopped) = tokio::sync::oneshot::channel::<()>();
+    let requests = async {
+        loop {
+            let req = tokio::select! {
+                req = rx.recv() => req,
+                reason = link.ended() => {
+                    ended.set(true);
+                    notify(Event::Unavailable { reason });
+                    break;
+                }
+            };
+            let Some(req) = req else { break };
+            match req {
+                Request::List { path, generation } => {
+                    notify(list_event(fs, &path, generation).await);
+                }
+                Request::MakeDir {
+                    dir,
+                    name,
+                    generation,
+                } => {
+                    if let Err(message) = make_dir(fs, &dir, &name).await {
+                        notify(Event::OperationFailed { message });
+                    }
+                    notify(list_event(fs, &dir, generation).await);
+                }
+                Request::Op {
+                    dir,
+                    op,
+                    generation,
+                } => {
+                    if let Err(message) = run_op(fs, &dir, &op, options).await {
+                        notify(Event::OperationFailed { message });
+                    }
+                    notify(list_event(fs, &dir, generation).await);
+                }
+                Request::Count {
+                    dir,
+                    names,
+                    generation,
+                } => {
+                    let (items, truncated) = count_tree(fs, &dir, &names).await;
+                    notify(Event::Counted {
+                        generation,
+                        items,
+                        truncated,
+                    });
+                }
+                Request::Transfer(t) => {
+                    if let Err(e) = queue_tx.try_send(t) {
+                        let t = match e {
+                            mpsc::error::TrySendError::Full(t)
+                            | mpsc::error::TrySendError::Closed(t) => t,
+                        };
+                        control.finish(t.id());
+                        notify(Event::TransferFailed {
+                            id: t.id(),
+                            name: t.name(),
+                            message: format!(
+                                "more than {MAX_QUEUED_TRANSFERS} transfers queued; try again when some finish"
+                            ),
+                        });
+                    }
+                }
+                Request::Answer(a) => {
+                    let _ = answer_tx.try_send(a);
+                }
+                Request::TermFolder => {
+                    if commands.is_some() {
+                        let _ = probe_tx.try_send(());
+                    } else {
+                        notify(Event::TermFolder(TermFolder::Unknown));
+                    }
+                }
+                #[cfg(test)]
+                Request::KillTransport => match link {
+                    Link::Child(child) => {
+                        let _ = child.start_kill();
+                    }
+                    Link::Stream { .. } | Link::Never => {
+                        ended.set(true);
+                        notify(Event::Unavailable {
+                            reason: "the SSH connection ended (killed by the test)".into(),
+                        });
+                        break;
+                    }
+                },
+            }
+        }
+        drop(stop_host);
+        drop(queue_tx);
+        drop(answer_tx);
+        drop(probe_tx);
+    };
+    let ctx = Ctx {
+        fs,
+        options,
+        notify,
+        control,
+    };
+    // Transfers (files and folder walks) run in their own FIFO loop on this task (tree.rs).
+    let transfers = tree::run(&ctx, queue_rx, answer_rx, &ended);
+    // Asked once, alongside browsing; abandoned when the handle goes away or the connection ends.
+    let host = async {
+        tokio::select! {
+            name = host => {
+                if let Some(name) = name {
+                    notify(Event::RemoteHost { name });
+                }
+            }
+            _ = host_stopped => {}
+        }
+    };
+    let probes = async {
+        if let Some(transport) = commands {
+            while probe_rx.recv().await.is_some() {
+                notify(Event::TermFolder(terminal_folder(transport).await));
+            }
+        }
+    };
+    tokio::join!(requests, transfers, host, probes);
+}
+
+/// What [`serve`] may run on the server besides file operations (helper commands on their own channels).
+#[derive(Clone, Copy)]
+enum Commands<'a> {
+    /// Nothing (FTP).
+    None,
+    /// Terminal-folder probes (SCP mode: the device may refuse them, which just answers "can't tell").
+    Run(&'a Transport),
+    /// Probes, and `hostname` once at the start (SFTP).
+    WithHostname(&'a Transport),
+}
+
+/// Runs `hostname` on the bound host through the terminal's connection (a constant command: nothing is quoted or
+/// interpolated). `None` if it can't run there (SFTP-only accounts) or prints anything that isn't a host name.
+async fn remote_hostname(transport: &Transport) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_helper(transport, Helper::Hostname, b"", 512),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_hostname(&out.stdout)
+}
+
+/// The engine's constant helper commands (nothing is quoted or interpolated into them; data travels on stdin).
+#[derive(Debug, Clone, Copy)]
+enum Helper {
+    Hostname,
+    Hash,
+    TermFolder,
+}
+
+/// Runs a helper on the bound host through the terminal's connection: writes `stdin`, then EOF, and reads at most
+/// `max` bytes of stdout. `Err` = it couldn't be started at all. Dropping the future kills the child or closes the
+/// channel.
+async fn run_helper(
+    transport: &Transport,
+    helper: Helper,
+    stdin: &[u8],
+    max: usize,
+) -> Result<CommandOutput, String> {
+    let mut cmd = match transport {
+        Transport::Ssh(remote) => {
+            let mut c = ssh(remote, &["-T"]);
+            match helper {
+                Helper::Hostname => c.arg("hostname"),
+                // The script has no quote, backslash or `!`: single quotes are literal in every login shell.
+                Helper::Hash => c.arg(format!("sh -c '{HASH_SCRIPT}'")),
+                Helper::TermFolder => c.arg(format!("sh -c '{TERM_FOLDER_SCRIPT}'")),
+            };
+            c
+        }
+        Transport::Ftp(_) => return Err("FTP can't run commands".into()),
+        Transport::Channels(ch) => {
+            let argv = match helper {
+                Helper::Hostname => vec!["hostname".to_string()],
+                Helper::Hash => vec!["sh".into(), "-c".into(), HASH_SCRIPT.into()],
+                Helper::TermFolder => vec!["sh".into(), "-c".into(), TERM_FOLDER_SCRIPT.into()],
+            };
+            return ch.exec(argv, stdin.to_vec(), max).await;
+        }
+        #[cfg(test)]
+        Transport::Local(_) => {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.arg("-c")
+                .arg(match helper {
+                    Helper::Hostname => "hostname",
+                    Helper::Hash => HASH_SCRIPT,
+                    Helper::TermFolder => TERM_FOLDER_SCRIPT,
+                })
+                .kill_on_drop(true);
+            c
+        }
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(stdin).await;
+        // Dropped here: EOF.
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "no output pipe".to_string())?;
+    let mut out = Vec::with_capacity(160);
+    let _ = stdout.take(max as u64).read_to_end(&mut out).await;
+    let status = child.wait().await.ok();
+    Ok(CommandOutput {
+        stdout: out,
+        exit_status: status
+            .and_then(|s| s.code())
+            .and_then(|c| u32::try_from(c).ok()),
+    })
+}
+
+/// Finds the terminal's folder on a Linux server without the shell's help (for shells that send no OSC 7). It runs on
+/// its own channel of the terminal's connection, so the connection's sshd process is an ancestor (one or two levels up,
+/// past the login shell running `sh -c`). That process's child with a controlling terminal is the terminal's shell;
+/// the terminal's foreground process group leader (`tpgid`) is what the user is in now (`expert` → bash, a nested
+/// `ssh` …). Prints its name and folder. Exit 3: more than one terminal on this connection (can't tell which).
+/// A constant: nothing is quoted or interpolated, one line, and no `'`, `\` or `!` (every login shell passes it
+/// through unchanged, as [`HASH_SCRIPT`]).
+const TERM_FOLDER_SCRIPT: &str = concat!(
+    "p=$PPID; i=0; ",
+    "while [ $i -lt 3 ]; do read -r c < /proc/$p/comm || exit 2; ",
+    "case $c in sshd*|dropbear*) break;; esac; ",
+    "read -r l < /proc/$p/stat || exit 2; set -- ${l##*\") \"}; p=$2; i=$((i+1)); done; ",
+    "[ $i -lt 3 ] || exit 2; t=; f=; ",
+    "for s in /proc/[0-9]*/stat; do read -r l 2>/dev/null < $s || continue; set -- ${l##*\") \"}; ",
+    "[ \"$2\" = \"$p\" ] || continue; [ \"$5\" = 0 ] && continue; ",
+    "[ -z \"$t\" ] || [ \"$t\" = \"$5\" ] || exit 3; t=$5; f=$6; done; ",
+    "[ -n \"$f\" ] && [ \"$f\" -gt 0 ] || exit 2; ",
+    "read -r c < /proc/$f/comm || exit 2; d=$(readlink /proc/$f/cwd) || exit 4; ",
+    "printf %s \"$c\"; echo; printf %s \"$d\""
+);
+
+/// Programs whose terminal is somewhere else: another host, a container or a serial device. Their own folder is not
+/// where the user is.
+const REMOTE_CLIENTS: &[&str] = &[
+    "ssh",
+    "telnet",
+    "mosh-client",
+    "rlogin",
+    "rsh",
+    "sshpass",
+    "autossh",
+    "docker",
+    "podman",
+    "kubectl",
+    "oc",
+    "lxc-attach",
+    "lxc",
+    "nsenter",
+    "chroot",
+    "machinectl",
+    "virsh",
+    "minicom",
+    "picocom",
+    "cu",
+];
+/// Terminal multiplexers: the shell the user sees runs inside them, and their own folder says nothing about it.
+const MULTIPLEXERS: &[&str] = &["tmux", "tmux: client", "screen", "zellij", "byobu"];
+
+/// Runs [`TERM_FOLDER_SCRIPT`] on the bound host (5 s at most) and reads its answer.
+async fn terminal_folder(transport: &Transport) -> TermFolder {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        run_helper(transport, Helper::TermFolder, b"", 4096 + 64),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.exit_status == Some(0) => parse_term_folder(&out.stdout),
+        _ => TermFolder::Unknown,
+    }
+}
+
+/// `name\nfolder` → where the terminal is. Remote data: anything odd is [`TermFolder::Unknown`].
+fn parse_term_folder(out: &[u8]) -> TermFolder {
+    let Ok(text) = std::str::from_utf8(out) else {
+        return TermFolder::Unknown;
+    };
+    let Some((name, path)) = text.split_once('\n') else {
+        return TermFolder::Unknown;
+    };
+    if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_control()) {
+        return TermFolder::Unknown;
+    }
+    if MULTIPLEXERS.contains(&name) {
+        return TermFolder::Unknown;
+    }
+    if REMOTE_CLIENTS.contains(&name) {
+        return TermFolder::Elsewhere(name.to_string());
+    }
+    let ok = path.starts_with('/')
+        && path.len() <= 4096
+        && !path.ends_with(" (deleted)")
+        && !path
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+        && path.split('/').all(|seg| seg != "." && seg != "..");
+    if ok {
+        TermFolder::Here(path.to_string())
+    } else {
+        TermFolder::Unknown
+    }
+}
+
+/// Bidi overrides and other invisible format characters (a folder name must not reorder what the panel shows).
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+fn parse_hostname(out: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(out).ok()?.lines().next()?.trim();
+    (!line.is_empty()
+        && line.len() <= 253
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    .then(|| line.to_ascii_lowercase())
+}
+
+/// The constant part of "Open terminal here" (SFTP-105, design review R1 B2). SSH has no remote argv: the command string is
+/// parsed by the user's login shell, which may be bash, zsh, dash, busybox sh, fish or tcsh, and no single quoting
+/// scheme is data-safe in all of them (fish reads `\'` inside single quotes). So the command is a constant with no
+/// `'`, `\`, `!` or newline inside the quotes, and the folder travels as base64 (`[A-Za-z0-9+/=]`, inert in every
+/// shell) in a separate word, decoded by `sh`. The encoded path ends in `/.` so `$(…)` can't eat trailing newlines.
+/// A failed decode or `cd` still opens the shell (in the home folder) rather than closing the pane.
+const TERMINAL_HERE_SCRIPT: &str = r#"d=$(printf %s "$1" | base64 -d 2>/dev/null) || d=$(printf %s "$1" | base64 -D 2>/dev/null); cd -- "$d"; exec "${SHELL:-/bin/sh}" -l"#;
+
+/// Standard base64 (RFC 4648, with padding).
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(T[((n >> shift) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The remote command for "Open terminal here": [`TERMINAL_HERE_SCRIPT`] plus the folder as one base64 word.
+/// `None` unless `dir` is absolute and free of NUL.
+pub fn terminal_here_command(dir: &str) -> Option<String> {
+    if !dir.starts_with('/') || dir.contains('\0') {
+        return None;
+    }
+    let marked = if dir.ends_with('/') {
+        format!("{dir}.")
+    } else {
+        format!("{dir}/.")
+    };
+    Some(format!(
+        "exec sh -c '{TERMINAL_HERE_SCRIPT}' sh {}",
+        base64(marked.as_bytes())
+    ))
+}
+
+/// Remote paths are POSIX; names from the server are untrusted (no '/', no "." / "..").
+pub fn join_remote(dir: &str, name: &str) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    Some(if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    })
+}
+
+/// Parent of a POSIX path (`/a/b` → `/a`, `/a` → `/`).
+pub fn parent_remote(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => trimmed[..i].to_string(),
+    }
+}
+
+fn basename(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+enum ListError {
+    NotADirectory { path: String, size: u64 },
+    Other(String),
+}
+
+async fn list_event<F: RemoteFs>(fs: &F, path: &str, generation: u64) -> Event {
+    match list(fs, path).await {
+        Ok((path, entries)) => Event::Listing {
+            generation,
+            path,
+            entries,
+        },
+        Err(ListError::NotADirectory { path, size }) => Event::NotADirectory {
+            generation,
+            path,
+            size,
+        },
+        Err(ListError::Other(message)) => Event::Error {
+            generation,
+            message,
+        },
+    }
+}
+
+async fn list<F: RemoteFs>(fs: &F, path: &str) -> Result<(String, Vec<FileEntry>), ListError> {
+    let path = fs
+        .canonicalize(path)
+        .await
+        .map_err(|e| ListError::Other(format!("{path}: {e}")))?;
+    let dir = match fs.list(&path).await {
+        Ok(d) => d,
+        Err(e) => {
+            // Only on failure: one stat to tell "a file" from "no access" (no extra round trip on the happy path).
+            return Err(match fs.stat(&path).await {
+                Ok(m) if !m.is_dir() => ListError::NotADirectory {
+                    size: m.size.unwrap_or(0),
+                    path,
+                },
+                _ => ListError::Other(format!("{path}: {e}")),
+            });
+        }
+    };
+    let mut entries: Vec<FileEntry> = dir
+        .into_iter()
+        .filter_map(|e| {
+            let name = e.name;
+            if name == "." || name == ".." || name.contains('/') {
+                return None;
+            }
+            let m = e.meta;
+            let is_symlink = m.is_symlink();
+            Some(FileEntry {
+                is_dir: m.is_dir(),
+                is_symlink,
+                size: m.size.unwrap_or(0),
+                mtime: m.mtime,
+                permissions: m.permissions,
+                name,
+            })
+        })
+        .collect();
+    sort_entries(&mut entries);
+    Ok((path, entries))
+}
+
+async fn run_op<F: RemoteFs>(fs: &F, dir: &str, op: &Op, options: Options) -> Result<(), String> {
+    let path = |name: &str| {
+        join_remote(dir, name)
+            .ok_or_else(|| format!("“{name}” isn't a valid name (no “/”, “.” or “..”)"))
+    };
+    match op {
+        Op::Rename { from, to } => {
+            let (src, dst) = (path(from)?, path(to.trim())?);
+            if src == dst {
+                return Ok(());
+            }
+            let m = fs.lstat(&src).await.map_err(|e| format!("{src}: {e}"))?;
+            // M1: a link can't replace anything on any server; a checked rename otherwise.
+            if options.hardlink && !m.is_dir() {
+                match fs.commit_free(&src, &dst).await {
+                    Ok(true) => {
+                        return fs.remove(&src).await.map_err(|e| {
+                            format!("renamed, but couldn't remove the old name {src}: {e}")
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(_) if fs.lstat(&dst).await.is_ok() => {
+                        return Err(format!("{dst} already exists; nothing was renamed"));
+                    }
+                    Err(_) => {} // no hard links on this file system
+                }
+            }
+            if fs.lstat(&dst).await.is_ok() {
+                return Err(format!("{dst} already exists; nothing was renamed"));
+            }
+            fs.rename(&src, &dst)
+                .await
+                .map_err(|e| format!("couldn't rename {src}: {e}"))
+        }
+        Op::Chmod { name, mode } => {
+            let p = path(name)?;
+            // Minor 7: SETSTAT follows links, so a link (or a file swapped for one) is refused.
+            let m = fs.lstat(&p).await.map_err(|e| format!("{p}: {e}"))?;
+            if m.is_symlink() {
+                return Err(format!(
+                    "{p} is a symbolic link; change the permissions of the file it points to instead"
+                ));
+            }
+            fs.set_mode(&p, mode & 0o7777)
+                .await
+                .map_err(|e| format!("couldn't change permissions of {p}: {e}"))
+        }
+        Op::Delete { items, recursive } => {
+            let targets: Vec<(String, &DeleteItem)> = items
+                .iter()
+                .map(|i| path(&i.name).map(|p| (p, i)))
+                .collect::<Result<_, _>>()?;
+            // Bound to what the confirmation showed: every item still exists and is still the kind it was shown as,
+            // or nothing is deleted (a file replaced by a same-named folder is never deleted with its contents).
+            for (p, item) in &targets {
+                let m = fs
+                    .lstat(p)
+                    .await
+                    .map_err(|e| format!("{p}: {e}; nothing was deleted"))?;
+                if m.is_dir() != item.is_dir {
+                    let now = if m.is_dir() {
+                        "a folder"
+                    } else {
+                        "not a folder"
+                    };
+                    return Err(format!(
+                        "{p} changed since it was selected (it is now {now}); nothing was deleted"
+                    ));
+                }
+            }
+            let folders: Vec<String> = items
+                .iter()
+                .filter(|i| i.is_dir)
+                .map(|i| i.name.clone())
+                .collect();
+            if *recursive && !folders.is_empty() {
+                let (count, truncated) = count_tree(fs, dir, &folders).await;
+                let count = count + (items.len() - folders.len()) as u64;
+                if truncated || count > MAX_DELETE_ENTRIES {
+                    return Err(format!(
+                        "more than {MAX_DELETE_ENTRIES} items ({count}+); nothing was deleted. Delete it from the terminal instead."
+                    ));
+                }
+            }
+            // M4: the cap is enforced while deleting too (a tree that grew after the count stops, and says so).
+            let mut budget = MAX_DELETE_ENTRIES;
+            let total = targets.len();
+            for (done, (p, item)) in targets.iter().enumerate() {
+                // Only an item shown as a folder is ever descended into.
+                let deep = *recursive && item.is_dir;
+                if let Err(e) = remove_tree(fs, p, deep, 0, &mut budget).await {
+                    return Err(if total > 1 {
+                        format!("deleted {done} of {total}; stopped at {p}: {e}")
+                    } else {
+                        e
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Removes `path`: a file or symlink directly (the link, never its target); a folder only when `recursive`
+/// (depth-first, bounded depth and count), else only if empty.
+///
+/// M4: right before reading or removing a folder it is checked again with `lstat` and its canonical path must still be
+/// `path` (paths here are built from a canonical folder plus names), so a folder swapped for a link to elsewhere is
+/// refused. SFTP v3 has no `openat`/`O_NOFOLLOW`, so a swap in the instant between that check and the server's own
+/// `opendir` can't be excluded; the window is one round trip, not the whole delete.
+async fn remove_tree<F: RemoteFs>(
+    fs: &F,
+    path: &str,
+    recursive: bool,
+    depth: usize,
+    budget: &mut u64,
+) -> Result<(), String> {
+    if *budget == 0 {
+        return Err(format!(
+            "stopped after {MAX_DELETE_ENTRIES} items (the folder grew after it was counted); some items were deleted"
+        ));
+    }
+    *budget -= 1;
+    let m = fs.lstat(path).await.map_err(|e| format!("{path}: {e}"))?;
+    if !m.is_dir() {
+        return fs
+            .remove(path)
+            .await
+            .map_err(|e| format!("couldn't delete {path}: {e}"));
+    }
+    let still_this_dir = async || -> Result<(), String> {
+        let m = fs.lstat(path).await.map_err(|e| format!("{path}: {e}"))?;
+        let canon = fs
+            .canonicalize(path)
+            .await
+            .map_err(|e| format!("{path}: {e}"))?;
+        if !m.is_dir() || canon != path {
+            return Err(format!(
+                "{path} changed into a link while deleting; stopped without following it"
+            ));
+        }
+        Ok(())
+    };
+    if recursive {
+        if depth >= MAX_DELETE_DEPTH {
+            return Err(format!("{path} is nested too deeply; stopped"));
+        }
+        still_this_dir().await?;
+        let entries: Vec<String> = fs
+            .list(path)
+            .await
+            .map_err(|e| format!("{path}: {e}"))?
+            .into_iter()
+            .map(|e| e.name)
+            .take(
+                usize::try_from(*budget)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1),
+            )
+            .collect();
+        still_this_dir().await?;
+        for name in entries {
+            if let Some(child) = join_remote(path, &name) {
+                Box::pin(remove_tree(fs, &child, true, depth + 1, budget)).await?;
+            }
+        }
+    }
+    still_this_dir().await?;
+    fs.rmdir(path)
+        .await
+        .map_err(|e| format!("couldn't delete folder {path}: {e} (is it empty?)"))
+}
+
+/// Entries under (and including) `names` in `dir`, counted without following symlinks; stops at
+/// [`MAX_DELETE_ENTRIES`] + 1 (`truncated`).
+async fn count_tree<F: RemoteFs>(fs: &F, dir: &str, names: &[String]) -> (u64, bool) {
+    let mut count = 0u64;
+    let mut stack: Vec<(String, usize)> = names
+        .iter()
+        .filter_map(|n| join_remote(dir, n))
+        .map(|p| (p, 0))
+        .collect();
+    while let Some((path, depth)) = stack.pop() {
+        count += 1;
+        if count > MAX_DELETE_ENTRIES {
+            return (count - 1, true);
+        }
+        let Ok(m) = fs.lstat(&path).await else {
+            continue;
+        };
+        if m.is_dir()
+            && depth < MAX_DELETE_DEPTH
+            && let Ok(rd) = fs.list(&path).await
+        {
+            for e in rd {
+                if let Some(child) = join_remote(&path, &e.name) {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    (count, false)
+}
+
+async fn make_dir<F: RemoteFs>(fs: &F, dir: &str, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    let target =
+        join_remote(dir, name).ok_or_else(|| format!("“{name}” isn't a valid folder name"))?;
+    if fs.exists(&target).await.unwrap_or(false) {
+        return Err(format!("{target} already exists"));
+    }
+    fs.mkdir(&target)
+        .await
+        .map_err(|e| format!("couldn't create {target}: {e}"))
+}
+
+/// Directories first, then case-insensitive by name.
+pub fn sort_entries(entries: &mut [FileEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+/// Everything a transfer needs, shared by the transfer loop. `fs` is the remote back end (mechanism only); all the
+/// policy below (temp names, conflicts, which commit, verification, cleanup) is written once against it.
+struct Ctx<'a, F> {
+    fs: &'a F,
+    options: Options,
+    notify: &'a (dyn Fn(Event) + Send + Sync),
+    control: &'a Control,
+}
+
+impl<F> Clone for Ctx<'_, F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for Ctx<'_, F> {}
+
+/// A finished, verified transfer.
+struct Done {
+    at: String,
+    bytes: u64,
+    verified: Verified,
+    commit: Commit,
+    /// (size, mtime) of the source as it was copied: a move removes the source only while it is still exactly that.
+    source: (u64, Option<u32>),
+    /// Edit transfers: the baseline to report (downloaded, or the new one after an edit upload).
+    edit: Option<EditBaseline>,
+}
+
+/// Suffix of the temporary file a transfer writes before it is moved into place.
+pub const PART_SUFFIX: &str = ".part";
+
+/// A file name from the server, made safe for the local file system: never a path, never `.`/`..`; on Windows the
+/// characters Windows forbids are replaced and reserved device names get a `_` prefix (REG-016, REG-023).
+pub fn local_name(remote_name: &str) -> Option<String> {
+    if remote_name.is_empty()
+        || remote_name == "."
+        || remote_name == ".."
+        || remote_name.contains('/')
+        || remote_name.contains('\0')
+    {
+        return None;
+    }
+    if !cfg!(windows) {
+        return Some(remote_name.to_string());
+    }
+    windows_safe_name(remote_name)
+}
+
+/// A name Windows opens as a device instead of a file (`CON`, `NUL.txt`, `COM1`, `LPT³.log`, `CONIN$`...). Windows
+/// matches on the part before the first dot, ignoring spaces at its end ("CON .txt" is the console), case-blind, and
+/// the superscript digits ¹ ² ³ count as port digits.
+pub fn windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port = |p: &str| {
+        stem.strip_prefix(p).is_some_and(|d| {
+            let mut c = d.chars();
+            matches!(
+                (c.next(), c.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port("COM")
+        || port("LPT")
+}
+
+/// The Windows rules of [`local_name`], testable on every platform.
+fn windows_safe_name(name: &str) -> Option<String> {
+    let mut s: String = name
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' => '_',
+            c if (c as u32) < 32 => '_',
+            c => c,
+        })
+        .collect();
+    // Windows drops trailing dots and spaces, which would silently change the name.
+    let keep = s.trim_end_matches(['.', ' ']).len();
+    if keep < s.len() {
+        let n = s.len() - keep;
+        s.truncate(keep);
+        s.extend(std::iter::repeat_n('_', n));
+    }
+    if windows_device_name(&s) {
+        s.insert(0, '_');
+    }
+    (!s.is_empty() && s != "." && s != "..").then_some(s)
+}
+
+/// `name`, or `name (1)`, `name (2)`… so a download never overwrites an existing local file.
+pub fn unique_local(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    (1..10_000)
+        .map(|i| dir.join(numbered(name, i)))
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .unwrap_or(candidate)
+}
+
+/// `report.txt` → `report (3).txt`; `.bashrc` → `.bashrc (3)`; `archive` → `archive (3)`.
+pub fn numbered(name: &str, i: u32) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({i}).{ext}"),
+        _ => format!("{name} ({i})"),
+    }
+}
+
+fn mtime_secs(m: &std::fs::Metadata) -> Option<u32> {
+    m.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+}
+
+/// Copies `src` to `dst` in chunks, reporting progress at most every 200 ms; feeds `hasher` with exactly the bytes
+/// written. `upload` says which side is the server (for messages).
+///
+/// Every single read and write is watched: a cancel is seen while it waits (not only between chunks), and one that
+/// moves no byte for the stall limit fails the transfer naming the side that stopped. The back end is marked as
+/// transferring meanwhile ([`RemoteFs::transferring`]): SFTP then lets a reply wait behind the data queued ahead of
+/// it, and this watch is what bounds a dead peer.
+#[allow(clippy::too_many_arguments)]
+async fn pump<F: RemoteFs, R, W>(
+    ctx: &Ctx<'_, F>,
+    src: &mut R,
+    dst: &mut W,
+    id: u64,
+    name: &str,
+    total: u64,
+    mut hasher: Option<&mut sha2::Sha256>,
+    upload: bool,
+) -> Result<u64, Stop>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use sha2::Digest;
+    let _transferring = Transferring::start(ctx.fs);
+    let stall = ctx.control.stall();
+    let (reading, writing) = if upload {
+        ("reading the local file", "sending to the server")
+    } else {
+        ("receiving from the server", "writing the local file")
+    };
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    let mut last = std::time::Instant::now();
+    loop {
+        if ctx.control.stopped(id) {
+            return Err(Stop::Cancelled);
+        }
+        let n = watched(ctx, id, stall, src.read(&mut buf), reading).await?;
+        if n == 0 {
+            return Ok(done);
+        }
+        let mut at = 0;
+        while at < n {
+            let w = watched(ctx, id, stall, dst.write(&buf[at..n]), writing).await?;
+            if w == 0 {
+                return Err(format!("{writing} stopped: nothing more could be written").into());
+            }
+            at += w;
+        }
+        if let Some(h) = hasher.as_deref_mut() {
+            h.update(&buf[..n]);
+        }
+        done += n as u64;
+        if last.elapsed() > Duration::from_millis(200) {
+            (ctx.notify)(Event::TransferProgress {
+                id,
+                name: name.to_string(),
+                done,
+                total,
+            });
+            last = std::time::Instant::now();
+        }
+    }
+}
+
+/// Waits for one I/O step of transfer `id`: its result, or `Cancelled` as soon as the transfer is cancelled, or a
+/// failure when it moved nothing for `limit` while `doing` (e.g. "sending to the server").
+async fn watched<T>(
+    ctx: &Ctx<'_, impl RemoteFs>,
+    id: u64,
+    limit: Duration,
+    step: impl std::future::Future<Output = std::io::Result<T>>,
+    doing: &str,
+) -> Result<T, Stop> {
+    tokio::select! {
+        r = step => r.map_err(|e| Stop::Failed(io_message(&e.to_string()))),
+        () = until_stopped(ctx.control, id) => Err(Stop::Cancelled),
+        () = tokio::time::sleep(limit) => Err(Stop::Failed(format!(
+            "no data moved for {} s while {doing}; the transfer was stopped",
+            limit.as_secs()
+        ))),
+    }
+}
+
+/// After the last byte of an upload was queued: waits until the server confirmed every write (SFTP drains its
+/// writes in flight here, then syncs), cancellable and bounded like the data itself.
+async fn drain<F: RemoteFs, W: tokio::io::AsyncWrite + Unpin>(
+    ctx: &Ctx<'_, F>,
+    dst: &mut W,
+    id: u64,
+) -> Result<(), Stop> {
+    let _transferring = Transferring::start(ctx.fs);
+    watched(
+        ctx,
+        id,
+        SFTP_DRAIN_TIMEOUT,
+        dst.flush(),
+        "waiting for the server to confirm the written data",
+    )
+    .await
+}
+
+/// The library's bare "Timeout" as a sentence.
+fn io_message(message: &str) -> String {
+    if message == "Timeout" {
+        "the server didn't answer in time (request timed out)".into()
+    } else {
+        message.to_string()
+    }
+}
+
+/// Marks a transfer as running on the back end for as long as it lives ([`RemoteFs::transferring`]); every way out
+/// of a transfer (done, failed, cancelled, parked) drops it.
+struct Transferring<'a, F: RemoteFs>(&'a F);
+
+impl<'a, F: RemoteFs> Transferring<'a, F> {
+    fn start(fs: &'a F) -> Self {
+        fs.transferring(true);
+        Transferring(fs)
+    }
+}
+
+impl<F: RemoteFs> Drop for Transferring<'_, F> {
+    fn drop(&mut self) {
+        self.0.transferring(false);
+    }
+}
+
+/// Resolves once transfer `id` is cancelled (checked every 200 ms, like the checksum wait).
+async fn until_stopped(control: &Control, id: u64) {
+    while !control.stopped(id) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// SHA-256 of an open local file, read through that same handle from the start (B1: what was written, not whatever the
+/// path names now). Streamed in chunks, cancellable.
+async fn hash_handle<F>(
+    ctx: &Ctx<'_, F>,
+    f: &mut tokio::fs::File,
+    id: u64,
+) -> Result<String, Stop> {
+    use sha2::Digest;
+    use tokio::io::AsyncSeekExt;
+    f.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if ctx.control.stopped(id) {
+            return Err(Stop::Cancelled);
+        }
+        let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(hex(&h.finalize()));
+        }
+        h.update(&buf[..n]);
+    }
+}
+
+/// The remote checksum command. It is a constant: the path is sent on stdin, never put into the command line, so no
+/// quoting of untrusted names is needed and every login shell (sh, bash, zsh, fish, csh) passes it through unchanged
+/// (no `'`, `\`, `!` inside). Exit status 127 means neither tool exists.
+const HASH_SCRIPT: &str =
+    r#"IFS= read -r p && { sha256sum -- "$p" 2>/dev/null || shasum -a 256 -- "$p"; }"#;
+
+/// SHA-256 of a remote file, computed on the server (SFTP: through the terminal's connection). `Err` means cancelled.
+async fn hash_remote<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    path: &str,
+    size: u64,
+    id: u64,
+) -> Result<Result<String, NoHash>, Stop> {
+    match ctx.fs.hash(path) {
+        Ok(run) => wait_hash(ctx, run, size, id).await,
+        Err(no) => Ok(Err(no)),
+    }
+}
+
+/// Waits for a started remote checksum: bounded by the file size, stopped on cancel. `Err` means cancelled.
+async fn wait_hash<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    run: impl std::future::Future<Output = Result<String, NoHash>>,
+    size: u64,
+    id: u64,
+) -> Result<Result<String, NoHash>, Stop> {
+    // Generous for big files (the server reads the whole file), bounded so a stuck server can't hold the queue forever.
+    let deadline = Duration::from_secs(30 + size / 50_000_000).min(Duration::from_secs(1800));
+    let cancelled = async {
+        while !ctx.control.stopped(id) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        r = run => Ok(r),
+        _ = cancelled => Err(Stop::Cancelled),
+        _ = tokio::time::sleep(deadline) => {
+            Ok(Err(NoHash::ThisFile("the checksum command timed out".into())))
+        }
+    }
+}
+
+/// The hash from `sha256sum`/`shasum` output: the first line that starts with 64 hex digits and a space (a login
+/// banner or greeting printed before it is skipped).
+fn parse_sha256(out: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(out).ok()?;
+    text.lines().find_map(|line| {
+        let line = line.strip_prefix('\\').unwrap_or(line);
+        let word = line.get(..64)?;
+        let next = line[64..].chars().next();
+        (word.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(next, Some(' ' | '\t') | None))
+            .then(|| word.to_ascii_lowercase())
+    })
+}
+
+/// Checksum step shared by both directions: `local` is the local hash (when checksums are on), `remote` the remote
+/// file to hash. A mismatch is a failure, never a success.
+async fn verify_checksum<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    local: Option<String>,
+    remote: &str,
+    size: u64,
+    id: u64,
+) -> Result<Verified, Stop> {
+    let Some(local) = local else {
+        return Ok(Verified::Size {
+            checksum_unavailable: None,
+        });
+    };
+    judge(local, hash_remote(ctx, remote, size, id).await?)
+}
+
+/// The verdict on a local hash and the server's answer: a mismatch is a failure, never a success; a server that
+/// couldn't hash leaves "size verified" with the reason.
+fn judge(local: String, remote: Result<String, NoHash>) -> Result<Verified, Stop> {
+    match remote {
+        Ok(theirs) if theirs == local => Ok(Verified::Sha256(local)),
+        Ok(theirs) => Err(Stop::Failed(format!(
+            "checksum mismatch: local {local}, server {theirs}; the transfer is not trusted"
+        ))),
+        Err(NoHash::Unavailable(reason) | NoHash::ThisFile(reason)) => Ok(Verified::Size {
+            checksum_unavailable: Some(reason),
+        }),
+    }
+}
+
+/// 96 random bits as hex, for temporary names nobody else can predict or share (B1).
+fn random_tag() -> String {
+    random_hex::<12>()
+}
+
+/// `N` random bytes as hex.
+fn random_hex<const N: usize>() -> String {
+    let mut b = [0u8; N];
+    if getrandom::fill(&mut b).is_err() {
+        // Uniqueness still holds (exclusive create + retry); only unpredictability is lost.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+            .to_le_bytes();
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = t[i % t.len()];
+        }
+    }
+    hex(&b)
+}
+
+/// `.name.myxterm-<random>.part`: hidden, per transfer, never shared with another transfer (B1).
+fn part_name(name: &str) -> String {
+    format!(".{name}.myxterm-{}{PART_SUFFIX}", random_tag())
+}
+
+/// Whether `name` looks like a MyXterm temporary (`.x.myxterm-<hex>.part`) or set-aside (`.x.myxterm-<hex>.old`)
+/// file. Such files are never removed automatically by a new transfer; this is for listing them.
+pub fn is_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(stem) = rest
+        .strip_suffix(PART_SUFFIX)
+        .or_else(|| rest.strip_suffix(".old"))
+    else {
+        return false;
+    };
+    // 96-bit tags (SFTP, local) and 128-bit tags (FTP, no exclusive create).
+    stem.rsplit_once(".myxterm-").is_some_and(|(base, tag)| {
+        !base.is_empty()
+            && (tag.len() == 24 || tag.len() == 32)
+            && tag.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Identity of an open local file, to check that a path still names the file this transfer wrote (B1).
+#[cfg(unix)]
+type FileId = (u64, u64);
+/// Windows: stable `std` exposes no file identity (`file_index` is unstable, and creation times survive "file
+/// tunneling" when a name is recreated), so there is no identity check there; the exclusive create of a random temp
+/// name is the protection. This type always compares equal and says so, instead of a unit value.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId;
+
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> FileId {
+    FileId
+}
+
+/// True when `path` (not following links) is still the file with identity `id`.
+async fn still_ours(path: &Path, id: FileId) -> bool {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(m) => m.file_type().is_file() && file_id(&m) == id,
+        Err(_) => false,
+    }
+}
+
+/// Creates this transfer's own temporary file in `dir`: a fresh random name, exclusive create, mode 0600 on Unix
+/// (a private file is never world-readable while in flight, M3). A collision is retried with a new name; an existing
+/// file is never deleted (B1).
+async fn create_local_part(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File), String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let part = dir.join(part_name(name));
+        let mut o = tokio::fs::OpenOptions::new();
+        o.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        o.mode(0o600);
+        match o.open(&part).await {
+            Ok(f) => return Ok((part, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => last = format!("{}: {e}", part.display()),
+        }
+    }
+    Err(if last.is_empty() {
+        format!("couldn't create a temporary file in {}", dir.display())
+    } else {
+        last
+    })
+}
+
+/// Remote counterpart: a fresh random name opened `CREATE | EXCLUDE` (no TRUNCATE: on a server that ignored EXCLUDE a
+/// planted file must not be emptied), then checked to be a regular, empty file. Nothing existing is ever deleted.
+async fn create_remote_part<F: RemoteFs>(
+    fs: &F,
+    dir: &str,
+    name: &str,
+) -> Result<(String, F::Handle), String> {
+    if !fs.caps().exclusive_create {
+        return create_remote_part_probed(fs, dir, name).await;
+    }
+    let mut last = String::new();
+    for _ in 0..8 {
+        let part = join_remote(dir, &part_name(name)).ok_or("invalid file name")?;
+        if fs.lstat(&part).await.is_ok() {
+            continue; // taken (astronomically unlikely): another random name
+        }
+        match fs.create_temp(&part).await {
+            Ok(f) => {
+                return match fs.lstat(&part).await {
+                    Ok(m) if m.is_regular() && m.size.unwrap_or(0) == 0 => Ok((part, f)),
+                    _ => Err(format!(
+                        "{part} isn't the new empty file that was just created; stopped without touching it"
+                    )),
+                };
+            }
+            Err(e) => last = format!("couldn't create {part}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Without exclusive create (FTP): a 128-bit random name, probed free right before the upload starts. Only a "not
+/// found" answer counts as free, never "couldn't check". There is no O_EXCL, so the name's unpredictability is the
+/// protection (R1 Q1: "practically equal"); the file is checked by name once written.
+async fn create_remote_part_probed<F: RemoteFs>(
+    fs: &F,
+    dir: &str,
+    name: &str,
+) -> Result<(String, F::Handle), String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let tagged = format!(".{name}.myxterm-{}{PART_SUFFIX}", random_hex::<16>());
+        let part = join_remote(dir, &tagged).ok_or("invalid file name")?;
+        match fs.lstat(&part).await {
+            Ok(_) => continue,
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("couldn't check {part}: {e}")),
+        }
+        match fs.create_temp(&part).await {
+            Ok(f) => return Ok((part, f)),
+            Err(e) => last = format!("couldn't create {part}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// What happens to an existing target.
+#[derive(Debug, PartialEq, Eq)]
+enum Resolved {
+    Overwrite,
+    Rename,
+    Skip(String),
+}
+
+/// The two sides of a conflict: (size, mtime) of the file being sent and of the one already there.
+#[derive(Debug, Clone, Copy)]
+struct Sides {
+    source: (u64, Option<u32>),
+    existing: (u64, Option<u32>),
+}
+
+/// Applies the conflict policy to an existing target. `answer` is the user's reply when this transfer was parked and
+/// re-run. With Ask and no answer it emits [`Event::Conflict`] and returns [`Stop::Park`]: the transfer waits aside
+/// and the queue keeps moving (M7).
+fn decide<F>(
+    ctx: &Ctx<'_, F>,
+    id: u64,
+    name: &str,
+    upload: bool,
+    target: &str,
+    sides: Sides,
+    answer: Option<Given>,
+) -> Result<Resolved, Stop> {
+    let policy = match answer {
+        // M1: the answer covers the file the question showed; if it has changed since, ask again.
+        Some((choice, shown)) if shown == sides.existing => choice.into(),
+        _ => ctx.control.policy_for(id),
+    };
+    if policy == ConflictPolicy::Ask {
+        let ((local_size, local_mtime), (remote_size, remote_mtime)) = if upload {
+            (sides.source, sides.existing)
+        } else {
+            (sides.existing, sides.source)
+        };
+        (ctx.notify)(Event::Conflict {
+            id,
+            name: name.to_string(),
+            upload,
+            target: target.to_string(),
+            local_size,
+            local_mtime,
+            remote_size,
+            remote_mtime,
+            folder: ctx.control.parent_of(id),
+        });
+        return Err(Stop::Park(sides.existing));
+    }
+    Ok(match policy {
+        ConflictPolicy::Overwrite => Resolved::Overwrite,
+        ConflictPolicy::Rename => Resolved::Rename,
+        ConflictPolicy::Skip | ConflictPolicy::Ask => Resolved::Skip("it already exists".into()),
+        ConflictPolicy::NewerOnly => match (sides.source.1, sides.existing.1) {
+            (Some(new), Some(old)) if new > old => Resolved::Overwrite,
+            (Some(_), Some(_)) => Resolved::Skip("the existing file is as new or newer".into()),
+            _ => Resolved::Skip("the dates can't be compared, so nothing was replaced".into()),
+        },
+    })
+}
+
+/// The first free `name (N).ext` in a remote folder.
+async fn unique_remote<F: RemoteFs>(fs: &F, dir: &str, name: &str) -> Result<String, String> {
+    for i in 1..1000 {
+        let candidate =
+            join_remote(dir, &numbered(name, i)).ok_or_else(|| "invalid file name".to_string())?;
+        if fs.lstat(&candidate).await.is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("no free name for {name} in {dir}"))
+}
+
+/// What the user approved for the target: `None` = it was free; `Some((size, mtime))` = replace exactly that file.
+type Approved = Option<(u64, Option<u32>)>;
+
+/// The state of a target right now, for [`Approved`] comparisons.
+fn same_state(now: Option<(u64, Option<u32>)>, approved: Approved) -> bool {
+    now == approved
+}
+
+/// Moves a finished local temporary file into place. `replace` = the user chose to overwrite `final_path`: an atomic
+/// rename. Otherwise a hard link onto the free name, which fails rather than clobber a file that appeared meanwhile
+/// (with a checked rename for file systems without hard links). The folder entry is synced afterwards (Unix).
+async fn commit_local(part: &Path, final_path: &Path, replace: bool) -> Result<(), CommitError> {
+    let appeared = || {
+        CommitError::appeared(format!(
+            "{} appeared while downloading; it was not overwritten",
+            final_path.display()
+        ))
+    };
+    if replace {
+        tokio::fs::rename(part, final_path)
+            .await
+            .map_err(|e| format!("{}: {e}", final_path.display()))?;
+    } else {
+        match tokio::fs::hard_link(part, final_path).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(part).await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(appeared()),
+            Err(_) => {
+                if tokio::fs::symlink_metadata(final_path).await.is_ok() {
+                    return Err(appeared());
+                }
+                tokio::fs::rename(part, final_path)
+                    .await
+                    .map_err(|e| format!("{}: {e}", final_path.display()))?;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(dir) = final_path.parent()
+        && let Ok(d) = tokio::fs::File::open(dir).await
+    {
+        let _ = d.sync_all().await;
+    }
+    Ok(())
+}
+
+/// A failed commit, and whether the temporary file must survive it (it may be the only copy of the data, M2).
+#[derive(Debug)]
+struct CommitError {
+    message: String,
+    keep_part: bool,
+    /// The free name was taken in the meantime (nothing was replaced): the caller decides again.
+    appeared: bool,
+    /// The server can't rename at all: only an explicitly chosen in-place write onto this target can upload (B6).
+    direct: Option<String>,
+}
+
+impl CommitError {
+    fn appeared(message: String) -> CommitError {
+        CommitError {
+            message,
+            keep_part: false,
+            appeared: true,
+            direct: None,
+        }
+    }
+
+    fn needs_direct(target: &str, message: String) -> CommitError {
+        CommitError {
+            message,
+            keep_part: false,
+            appeared: false,
+            direct: Some(target.to_string()),
+        }
+    }
+}
+
+impl From<String> for CommitError {
+    fn from(message: String) -> CommitError {
+        CommitError {
+            message,
+            keep_part: false,
+            appeared: false,
+            direct: None,
+        }
+    }
+}
+
+impl From<CommitError> for Stop {
+    fn from(e: CommitError) -> Stop {
+        if let Some(target) = e.direct {
+            Stop::NeedsDirect {
+                target,
+                reason: e.message,
+            }
+        } else if e.keep_part {
+            Stop::FailedKeep(e.message)
+        } else {
+            Stop::Failed(e.message)
+        }
+    }
+}
+
+/// Moves a finished remote temporary file into place (see [`Commit`]).
+async fn commit_remote<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    part: &str,
+    target: &str,
+    replace: bool,
+) -> Result<Commit, CommitError> {
+    let fs = ctx.fs;
+    let caps = fs.caps();
+    if !replace {
+        if ctx.options.hardlink && caps.noclobber_commit == NoclobberCommit::Link {
+            match fs.commit_free(part, target).await {
+                Ok(true) => {
+                    let _ = fs.remove(part).await;
+                    return Ok(Commit::Link);
+                }
+                Ok(false) => {} // the server doesn't offer it
+                Err(_) => {
+                    if fs.lstat(target).await.is_ok() {
+                        return Err(CommitError::appeared(format!(
+                            "{target} appeared during the upload; it was not replaced"
+                        )));
+                    }
+                    // A file system without hard links: fall through to the checked rename.
+                }
+            }
+        }
+        if caps.lstat {
+            if fs.lstat(target).await.is_ok() {
+                return Err(CommitError::appeared(format!(
+                    "{target} appeared during the upload; it was not replaced"
+                )));
+            }
+        } else {
+            // Without lstat (FTP) only "not found" means free; "couldn't check" never does.
+            match fs.lstat(target).await {
+                Ok(_) => {
+                    return Err(CommitError::appeared(format!(
+                        "{target} appeared during the upload; it was not replaced"
+                    )));
+                }
+                Err(e) if e.kind == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "couldn't check {target} before moving the upload into place: {e}"
+                    )
+                    .into());
+                }
+            }
+        }
+        if let Err(e) = fs.rename(part, target).await {
+            let message = format!("couldn't move the upload into place at {target}: {e}");
+            return Err(if e.kind == ErrorKind::Unsupported {
+                CommitError::needs_direct(target, message)
+            } else {
+                message.into()
+            });
+        }
+        return Ok(Commit::Rename);
+    }
+    if !caps.atomic_replace {
+        // One rename over the old file where the server allows it (not claimed atomic).
+        match fs.commit_replace(part, target).await {
+            Ok(true) => return Ok(Commit::RenameOver),
+            Ok(false) => {} // refused over an existing file: the old one is put aside instead
+            Err(e) if e.kind == ErrorKind::Unsupported => {
+                return Err(CommitError::needs_direct(
+                    target,
+                    format!("couldn't replace {target}: {e}"),
+                ));
+            }
+            Err(e) => return Err(format!("couldn't replace {target}: {e}").into()),
+        }
+    }
+    if ctx.options.posix_rename && caps.atomic_replace {
+        match fs.commit_replace(part, target).await {
+            Ok(true) => return Ok(Commit::PosixRename),
+            Ok(false) => {}
+            Err(e) => return Err(format!("couldn't replace {target}: {e}").into()),
+        }
+    }
+    // No posix-rename: move the old file aside under a unique name, rename the new one in, then delete the old one.
+    let dir = parent_remote(target);
+    let aside = join_remote(
+        &dir,
+        &format!(".{}.myxterm-{}.old", basename(target), random_tag()),
+    )
+    .ok_or_else(|| format!("{target}: invalid name"))?;
+    if fs.lstat(&aside).await.is_ok() {
+        return Err(format!("{aside} exists; nothing was replaced").into());
+    }
+    fs.rename(target, &aside)
+        .await
+        .map_err(|e| format!("couldn't move {target} aside: {e}; nothing was replaced"))?;
+    #[cfg(test)]
+    let second: Result<(), String> = if ctx.options.fail.second_rename {
+        Err("injected failure".into())
+    } else {
+        fs.rename(part, target).await.map_err(|e| e.to_string())
+    };
+    #[cfg(not(test))]
+    let second: Result<(), String> = fs.rename(part, target).await.map_err(|e| e.to_string());
+    match second {
+        Ok(()) => {
+            let _ = fs.remove(&aside).await;
+            Ok(Commit::ReplaceFallback)
+        }
+        Err(e) => {
+            #[cfg(test)]
+            let restored: Result<(), String> = if ctx.options.fail.restore {
+                Err("injected failure".into())
+            } else {
+                fs.rename(&aside, target).await.map_err(|e| e.to_string())
+            };
+            #[cfg(not(test))]
+            let restored: Result<(), String> =
+                fs.rename(&aside, target).await.map_err(|e| e.to_string());
+            match restored {
+                Ok(()) => Err(format!(
+                    "couldn't replace {target}: {e}; the old file is back in place"
+                )
+                .into()),
+                // M2: the real state, and the upload is kept (it may be the only copy of the new data).
+                Err(e2) => Err(CommitError {
+                    direct: None,
+                    message: format!(
+                        "couldn't replace {target}: {e}; putting the old file back failed too ({e2}). \
+                         The old file is at {aside} and the upload at {part}; nothing was deleted"
+                    ),
+                    keep_part: true,
+                    appeared: false,
+                }),
+            }
+        }
+    }
+}
+
+/// A remote target as it is now, for comparing with what the user approved.
+async fn remote_state<F: RemoteFs>(fs: &F, target: &str) -> Option<(u64, Option<u32>)> {
+    fs.lstat(target)
+        .await
+        .ok()
+        .map(|m| (m.size.unwrap_or(0), m.mtime))
+}
+
+/// A local target as it is now (not following links).
+async fn local_state(path: &Path) -> Option<(u64, Option<u32>)> {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .ok()
+        .map(|m| (m.len(), mtime_secs(&m)))
+}
+
+/// The mode for a downloaded file: the server's permission bits as if under umask 022 (`0600` stays `0600`, `0666`
+/// becomes `0644`). The real umask isn't read (no libc); 022 is the common default.
+#[cfg(unix)]
+fn local_mode(remote: Option<u32>) -> u32 {
+    remote.map_or(0o644, |m| m & 0o777 & !0o022)
+}
+
+/// `strict` (files of a folder transfer): links are never followed, neither the source nor an existing target.
+async fn download<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    remote: &str,
+    local_dir: &Path,
+    id: u64,
+    name: &str,
+    answer: Option<Given>,
+    strict: bool,
+) -> Result<Done, Stop> {
+    let fs = ctx.fs;
+    let local = local_name(name).ok_or("invalid file name")?;
+    let meta: Meta = if strict {
+        let m = fs.lstat(remote).await.map_err(|e| e.to_string())?;
+        if !m.is_regular() {
+            return Err(format!("{remote} is no longer a regular file; not copied").into());
+        }
+        m
+    } else {
+        fs.stat(remote).await.map_err(|e| e.to_string())?
+    };
+    if meta.is_dir() {
+        return Err("a folder is copied as a folder transfer, not as a file".into());
+    }
+    let total = meta.size.unwrap_or(0);
+    let mut final_path = local_dir.join(&local);
+    let mut replace = false;
+    let mut approved: Approved = None;
+    if let Ok(mut existing) = tokio::fs::symlink_metadata(&final_path).await {
+        if strict && existing.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a link; not replaced inside a folder copy",
+                final_path.display()
+            )
+            .into());
+        }
+        // M3: a symlink is not severed: the file it points to is the one replaced (or the transfer refuses).
+        if existing.file_type().is_symlink() {
+            let real = tokio::fs::canonicalize(&final_path).await.map_err(|_| {
+                format!(
+                    "{} is a link to a missing file; not replaced",
+                    final_path.display()
+                )
+            })?;
+            existing = tokio::fs::symlink_metadata(&real)
+                .await
+                .map_err(|e| e.to_string())?;
+            final_path = real;
+        }
+        if existing.is_dir() {
+            return Err(format!(
+                "a folder named {local} is already in {}",
+                local_dir.display()
+            )
+            .into());
+        }
+        let sides = Sides {
+            source: (total, meta.mtime),
+            existing: (existing.len(), mtime_secs(&existing)),
+        };
+        let shown = final_path.display().to_string();
+        match decide(ctx, id, name, false, &shown, sides, answer)? {
+            Resolved::Overwrite => {
+                replace = true;
+                approved = Some(sides.existing);
+            }
+            Resolved::Rename => final_path = unique_local(local_dir, &local),
+            Resolved::Skip(why) => return Err(Stop::Skipped(why)),
+        }
+    }
+    let dir = final_path
+        .parent()
+        .map_or_else(|| local_dir.to_path_buf(), Path::to_path_buf);
+    let mut src = fs.open_read(remote).await.map_err(|e| e.to_string())?;
+    let (part, mut dst) = create_local_part(&dir, &local).await?;
+    let ident = dst
+        .metadata()
+        .await
+        .map(|m| file_id(&m))
+        .map_err(|e| e.to_string());
+    let result: Result<Verified, Stop> = async {
+        let ident = ident.clone()?;
+        // Never more than one byte past the reported size reaches the disk (a server, or an SCP device whose second
+        // answer differs from the first, can't fill the local disk).
+        let done = {
+            let mut capped = (&mut src).take(total.saturating_add(1));
+            pump(ctx, &mut capped, &mut dst, id, name, total, None, false).await?
+        };
+        if done > total {
+            return Err(if total == 0 {
+                "the server reported 0 bytes but sent data (a special file?); not saved".into()
+            } else {
+                format!("the server sent more than the {total} bytes it reported; not saved").into()
+            });
+        }
+        fs.finish_read(&mut src).await.map_err(|e| e.to_string())?;
+        dst.flush().await.map_err(|e| e.to_string())?;
+        if done != total {
+            return Err(format!("size mismatch: got {done} bytes, server reports {total}").into());
+        }
+        // Keep the server's modification time (unless the user wants the download's), then make the data durable before it is moved into place.
+        let file = dst
+            .try_clone()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_std()
+            .await;
+        let mtime = meta
+            .mtime
+            .filter(|_| ctx.control.keep_dates.load(Ordering::Relaxed));
+        tokio::task::spawn_blocking(move || {
+            if let Some(m) = mtime {
+                let _ = file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(m.into()));
+            }
+            file.sync_all()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        // The file must not have changed on the server while it was read.
+        let after = fs.stat(remote).await.map_err(|e| e.to_string())?;
+        if after.size.unwrap_or(0) != total || after.mtime != meta.mtime {
+            return Err("the file changed on the server during the download; try again".into());
+        }
+        // B1: hash what this transfer wrote, through its own handle. The server hashes its copy at the same time
+        // (its own channel or process): the two full reads overlap instead of adding up. The first failure or a
+        // cancel stops both.
+        let verified = if ctx.control.checksum.load(Ordering::Relaxed) {
+            match fs.hash(remote) {
+                // Known before anything runs (SFTP-only account): no point reading the local file again.
+                Err(NoHash::Unavailable(reason) | NoHash::ThisFile(reason)) => Verified::Size {
+                    checksum_unavailable: Some(reason),
+                },
+                Ok(run) => {
+                    let (local, theirs) = tokio::try_join!(
+                        hash_handle(ctx, &mut dst, id),
+                        wait_hash(ctx, run, total, id)
+                    )?;
+                    judge(local, theirs)?
+                }
+            }
+        } else {
+            Verified::Size {
+                checksum_unavailable: None,
+            }
+        };
+        if !still_ours(&part, ident).await {
+            return Err(
+                "the temporary file was replaced by something else; nothing was saved".into(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = local_mode(meta.permissions);
+            tokio::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(verified)
+    }
+    .await;
+    drop(dst);
+    let cleanup = async || {
+        // Only this transfer's own file is ever removed (B1).
+        if let Ok(ident) = &ident
+            && still_ours(&part, *ident).await
+        {
+            let _ = tokio::fs::remove_file(&part).await;
+        }
+    };
+    let verified = match result {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup().await;
+            return Err(e);
+        }
+    };
+    // M1: replace only the file the user approved; a target that appeared or changed meanwhile is asked about again.
+    for attempt in 0.. {
+        let now = local_state(&final_path).await;
+        if !same_state(now, approved) {
+            match now {
+                Some(existing) => {
+                    let sides = Sides {
+                        source: (total, meta.mtime),
+                        existing,
+                    };
+                    let shown = final_path.display().to_string();
+                    match decide(ctx, id, name, false, &shown, sides, None) {
+                        // The policy (not a stale answer) covers the file as it is now.
+                        Ok(Resolved::Overwrite) => {
+                            replace = true;
+                            approved = Some(existing);
+                        }
+                        Ok(Resolved::Rename) => {
+                            final_path = unique_local(&dir, &local);
+                            replace = false;
+                            approved = None;
+                        }
+                        Ok(Resolved::Skip(why)) => {
+                            cleanup().await;
+                            return Err(Stop::Skipped(why));
+                        }
+                        // Asked again: the transfer runs again once answered.
+                        Err(e) => {
+                            cleanup().await;
+                            return Err(e);
+                        }
+                    }
+                }
+                // The approved file went away: nothing to replace any more, so commit without clobbering.
+                None => {
+                    replace = false;
+                    approved = None;
+                }
+            }
+        }
+        match commit_local(&part, &final_path, replace).await {
+            Ok(()) => break,
+            Err(e) if e.appeared && attempt < 3 => continue,
+            Err(e) => {
+                cleanup().await;
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(Done {
+        at: final_path.display().to_string(),
+        bytes: total,
+        verified,
+        commit: Commit::Local,
+        source: (total, meta.mtime),
+        edit: None,
+    })
+}
+
+/// How an upload is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadKind {
+    /// A file the user picked: temporary file, verify, commit.
+    File,
+    /// A file of a folder transfer: the same, and links are never followed (`strict`).
+    InFolder,
+    /// Straight onto the final name, only when the user chose it (R1 B6).
+    InPlace,
+}
+
+async fn upload<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    local: &Path,
+    remote_dir: &str,
+    id: u64,
+    name: &str,
+    answer: Option<Given>,
+    kind: UploadKind,
+) -> Result<Done, Stop> {
+    use sha2::Digest;
+    let fs = ctx.fs;
+    let caps = fs.caps();
+    let strict = kind == UploadKind::InFolder;
+    let direct = kind == UploadKind::InPlace;
+    let mut target = join_remote(remote_dir, name).ok_or("invalid file name")?;
+    let mut dir = remote_dir.to_string();
+    let meta = if strict {
+        let m = tokio::fs::symlink_metadata(local)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !m.file_type().is_file() {
+            return Err(format!(
+                "{} is no longer a regular file; not copied",
+                local.display()
+            )
+            .into());
+        }
+        m
+    } else {
+        tokio::fs::metadata(local)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    if meta.is_dir() {
+        return Err("a folder is copied as a folder transfer, not as a file".into());
+    }
+    if direct && caps.exclusive_create {
+        return Err(
+            "in-place writes are only offered for servers that can't take a temporary file; this one can".into(),
+        );
+    }
+    // B6: never fall back to writing over the final name on our own; stop before anything is written. SCP
+    // (`in_place_new`) writes onto a name only once the device said that name is free.
+    let mut new_in_place = false;
+    if !direct && caps.noclobber_commit == NoclobberCommit::None {
+        let free = if caps.in_place_new {
+            match fs.lstat(&target).await {
+                Err(e) if e.kind == ErrorKind::NotFound => true,
+                // A name that can't be sent safely: nothing to ask about.
+                Err(e) if e.kind == ErrorKind::Unsupported => return Err(e.message.into()),
+                // The device sent a file record: there is a file to replace (asked below).
+                Ok(m) if m.is_regular() => false,
+                // A folder, "not a regular file", a refusal or no answer: we can't tell what is there, so there is
+                // nothing to offer replacing (review R1 M2: `scp -t <folder>` would write inside it).
+                Ok(_) => {
+                    return Err(format!("{target} isn't a file; nothing was written").into());
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "couldn't tell what is at {target} ({e}); nothing was written"
+                    )
+                    .into());
+                }
+            }
+        } else {
+            false
+        };
+        if !free {
+            return Err(Stop::NeedsDirect {
+                reason: if caps.in_place_new {
+                    format!(
+                        "SCP writes straight onto the file name (no temporary file), so replacing {target} in place would leave it incomplete if the upload is interrupted"
+                    )
+                } else {
+                    "the server can't rename files, so the upload can't be written to a temporary name first"
+                        .into()
+                },
+                target,
+            });
+        }
+        new_in_place = true;
+    }
+    let mut replace = false;
+    let mut approved: Approved = None;
+    // Mode for the new file: the local file's permission bits, or the replaced file's (M3).
+    #[cfg(unix)]
+    let mut mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mut mode: Option<u32> = None;
+    let mut owner: Option<(u32, u32)> = None;
+    // A name the device just reported free isn't probed again here (the in-place write re-checks it).
+    let existing = if new_in_place {
+        Err(FsError::other("free"))
+    } else {
+        fs.lstat(&target).await
+    };
+    if let Ok(mut existing) = existing {
+        if strict && existing.is_symlink() {
+            return Err(format!("{target} is a link; not replaced inside a folder copy").into());
+        }
+        // M3: never sever a symlink: replace the file it points to, in its own folder, or refuse.
+        if existing.is_symlink() {
+            let real = fs
+                .canonicalize(&target)
+                .await
+                .map_err(|_| format!("{target} is a link to a missing file; not replaced"))?;
+            existing = fs
+                .lstat(&real)
+                .await
+                .map_err(|_| format!("{target} is a link to a missing file; not replaced"))?;
+            dir = parent_remote(&real);
+            target = real;
+        }
+        if existing.is_dir() {
+            return Err(format!("a folder named {name} is already in {remote_dir}").into());
+        }
+        let sides = Sides {
+            source: (meta.len(), mtime_secs(&meta)),
+            existing: (existing.size.unwrap_or(0), existing.mtime),
+        };
+        match decide(ctx, id, name, true, &target, sides, answer)? {
+            Resolved::Overwrite => {
+                replace = true;
+                approved = Some(sides.existing);
+                if let Some(p) = existing.permissions {
+                    mode = Some(p & 0o7777);
+                }
+                owner = existing.uid.zip(existing.gid);
+            }
+            Resolved::Rename => target = unique_remote(fs, &dir, name).await?,
+            Resolved::Skip(why) => return Err(Stop::Skipped(why)),
+        }
+    }
+    let total = meta.len();
+    let local_mtime = mtime_secs(&meta);
+    let mut src = tokio::fs::File::open(local)
+        .await
+        .map_err(|e| e.to_string())?;
+    if direct || new_in_place {
+        let source = Source {
+            local,
+            total,
+            mtime: local_mtime,
+            mode,
+        };
+        return upload_in_place(ctx, &mut src, source, target, approved, id, name).await;
+    }
+    let (part, mut dst) = create_remote_part(fs, &dir, &basename(&target)).await?;
+    let result: Result<(Verified, Commit), Stop> = async {
+        let mut hasher = ctx
+            .control
+            .checksum
+            .load(Ordering::Relaxed)
+            .then(sha2::Sha256::new);
+        let done = pump(
+            ctx,
+            &mut src,
+            &mut dst,
+            id,
+            name,
+            total,
+            hasher.as_mut(),
+            true,
+        )
+        .await?;
+        drain(ctx, &mut dst, id).await?;
+        // Minor 9: a local file changed in place while it was read is not "verified".
+        let after = tokio::fs::metadata(local)
+            .await
+            .map_err(|e| e.to_string())?;
+        if done != total || after.len() != total || mtime_secs(&after) != local_mtime {
+            return Err("the local file changed during the upload; nothing was replaced".into());
+        }
+        // B1: size by the open handle (where the back end has handles), not by a path someone else could swap.
+        let written = fs.finish(&mut dst).await.map_err(|e| e.to_string())?;
+        if written != total {
+            return Err(format!("size mismatch on the server: {written} of {total} bytes").into());
+        }
+        // Times, mode and (if allowed) owner (M3), then durable and closed.
+        let seal = Seal {
+            mtime: local_mtime,
+            mode,
+            owner,
+        };
+        let times_set = fs
+            .seal(&mut dst, &part, seal)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Re-check the exact temporary path this transfer created, right before using it by path.
+        let m = fs.lstat(&part).await.map_err(|e| e.to_string())?;
+        if !m.is_regular() || m.size.unwrap_or(0) != total {
+            return Err("the temporary file changed on the server; nothing was replaced".into());
+        }
+        // Minor 11: servers with coarse timestamps round; 2 s is tolerated.
+        if times_set
+            && let (Some(got), Some(want)) = (m.mtime, local_mtime)
+            && got.abs_diff(want) > 2
+        {
+            return Err(
+                "the server didn't keep the modification time; the upload is not trusted".into(),
+            );
+        }
+        let local_hash = hasher.map(|h| hex(&h.finalize()));
+        let verified = verify_checksum(ctx, local_hash, &part, total, id).await?;
+        // Without handles the checks above went by name: say so (R1 Q1).
+        let verified = if caps.verify_by_handle {
+            verified
+        } else {
+            verified.by_name()
+        };
+        // M1: replace only the file the user approved; ask again if it changed or appeared meanwhile (also when it
+        // appears in the instant before the no-clobber commit, which then refuses).
+        for attempt in 0.. {
+            let now = remote_state(fs, &target).await;
+            if !same_state(now, approved) {
+                match now {
+                    Some(existing) => {
+                        let sides = Sides {
+                            source: (total, local_mtime),
+                            existing,
+                        };
+                        // The policy covers the file as it is now; Ask parks and the transfer runs again when answered.
+                        match decide(ctx, id, name, true, &target, sides, None)? {
+                            Resolved::Overwrite => {
+                                replace = true;
+                                approved = Some(existing);
+                            }
+                            Resolved::Rename => {
+                                target = unique_remote(fs, &dir, name).await?;
+                                replace = false;
+                                approved = None;
+                            }
+                            Resolved::Skip(why) => return Err(Stop::Skipped(why)),
+                        }
+                    }
+                    None => {
+                        replace = false;
+                        approved = None;
+                    }
+                }
+            }
+            match commit_remote(ctx, &part, &target, replace).await {
+                Err(e) if e.appeared && attempt < 3 => continue,
+                Err(e) => return Err(e.into()),
+                Ok(commit) => return Ok((verified, commit)),
+            }
+        }
+        unreachable!("the loop returns")
+    }
+    .await;
+    match result {
+        Ok((verified, commit)) => Ok(Done {
+            at: target,
+            bytes: total,
+            verified,
+            commit,
+            source: (total, local_mtime),
+            edit: None,
+        }),
+        Err(e) => {
+            fs.abort(&mut dst).await;
+            drop(dst);
+            // Only the exact temporary path this transfer created is removed, and never when it may be the only copy.
+            if !matches!(e, Stop::FailedKeep(_)) {
+                let removed = matches!(
+                    tokio::time::timeout(CLEANUP_WAIT, fs.remove(&part)).await,
+                    Ok(Ok(()))
+                );
+                // Say so when it stays behind (a link that stopped can't remove it), so nobody wonders what it is.
+                if !removed && let Stop::Failed(message) = e {
+                    return Err(Stop::Failed(format!(
+                        "{message}; the temporary file {part} couldn't be removed"
+                    )));
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The local file of an upload, as it was checked before the transfer started.
+struct Source<'p> {
+    local: &'p Path,
+    total: u64,
+    mtime: Option<u32>,
+    mode: Option<u32>,
+}
+
+/// R1 B6, only when the user chose it: writes straight onto `target` (no temporary file), then verifies by name.
+/// Nothing here ever deletes: if the write fails or is cancelled half-way, `target` may be incomplete and the message
+/// says so (the old file is gone either way).
+async fn upload_in_place<F: RemoteFs>(
+    ctx: &Ctx<'_, F>,
+    src: &mut tokio::fs::File,
+    source: Source<'_>,
+    target: String,
+    approved: Approved,
+    id: u64,
+    name: &str,
+) -> Result<Done, Stop> {
+    use sha2::Digest;
+    let fs = ctx.fs;
+    let total = source.total;
+    // The approved state must still hold right before the old file is overwritten. A back end that writes new names
+    // without asking (SCP) must see the name reported missing again: any other answer is not "still free" (R1 M3).
+    let in_place_new = fs.caps().in_place_new;
+    if in_place_new && approved.is_none() {
+        match fs.lstat(&target).await {
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(
+                    format!("{target} appeared since it was checked; nothing was written").into(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "couldn't confirm {target} is still free ({e}); nothing was written"
+                )
+                .into());
+            }
+        }
+    } else if !same_state(remote_state(fs, &target).await, approved) {
+        return Err(format!("{target} changed since it was checked; nothing was written").into());
+    }
+    let mut dst = fs
+        .create_direct(&target, total, source.mode)
+        .await
+        .map_err(|e| format!("couldn't write {target}: {e}"))?;
+    let result: Result<Verified, Stop> = async {
+        let mut hasher = ctx
+            .control
+            .checksum
+            .load(Ordering::Relaxed)
+            .then(sha2::Sha256::new);
+        let done = pump(ctx, src, &mut dst, id, name, total, hasher.as_mut(), true).await?;
+        tokio::time::timeout(Duration::from_secs(120), dst.flush())
+            .await
+            .map_err(|_| "the server didn't take the last bytes within 120 s".to_string())?
+            .map_err(|e| e.to_string())?;
+        let after = tokio::fs::metadata(source.local)
+            .await
+            .map_err(|e| e.to_string())?;
+        if done != total || after.len() != total || mtime_secs(&after) != source.mtime {
+            return Err("the local file changed during the upload".into());
+        }
+        let written = fs.finish(&mut dst).await.map_err(|e| e.to_string())?;
+        if written != total {
+            return Err(format!("size mismatch on the server: {written} of {total} bytes").into());
+        }
+        let seal = Seal {
+            mtime: source.mtime,
+            mode: source.mode,
+            owner: None,
+        };
+        fs.seal(&mut dst, &target, seal)
+            .await
+            .map_err(|e| e.to_string())?;
+        let local_hash = hasher.map(|h| hex(&h.finalize()));
+        let verified = verify_checksum(ctx, local_hash, &target, total, id).await?;
+        // SCP: the only size we have is our own count and one ack byte, so without a read-back nothing was verified,
+        // and saying "size verified" would be untrue (review R1 M2).
+        Ok(match verified {
+            Verified::Size {
+                checksum_unavailable,
+            } if in_place_new => Verified::NotVerified {
+                reason: checksum_unavailable
+                    .unwrap_or_else(|| "checksums are off, and SCP reports no size".to_string()),
+            },
+            v => v.by_name(),
+        })
+    }
+    .await;
+    match result {
+        Ok(verified) => Ok(Done {
+            at: target,
+            bytes: total,
+            verified,
+            commit: Commit::Direct,
+            source: (total, source.mtime),
+            edit: None,
+        }),
+        Err(e) => {
+            fs.abort(&mut dst).await;
+            let why = match e {
+                Stop::Cancelled => "cancelled".to_string(),
+                Stop::Failed(m) | Stop::FailedKeep(m) => m,
+                other => return Err(other),
+            };
+            Err(Stop::Failed(format!(
+                "{why}; {target} was being written in place and may now be incomplete"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_path_helpers_reject_traversal() {
+        assert_eq!(
+            join_remote("/home/a", "f.txt").as_deref(),
+            Some("/home/a/f.txt")
+        );
+        assert_eq!(join_remote("/", "etc").as_deref(), Some("/etc"));
+        assert_eq!(join_remote("/x", "../../etc/passwd"), None);
+        assert_eq!(join_remote("/x", ".."), None);
+        assert_eq!(join_remote("/x", "a\0b"), None);
+        assert_eq!(parent_remote("/a/b/c"), "/a/b");
+        assert_eq!(parent_remote("/a"), "/");
+        assert_eq!(parent_remote("/"), "/");
+        assert_eq!(basename("/a/b.txt"), "b.txt");
+    }
+
+    #[test]
+    fn directories_sort_first() {
+        let e = |name: &str, is_dir| FileEntry {
+            name: name.into(),
+            is_dir,
+            is_symlink: false,
+            size: 0,
+            mtime: None,
+            permissions: None,
+        };
+        let mut v = vec![
+            e("b.txt", false),
+            e("Zeta", true),
+            e("a.txt", false),
+            e("alpha", true),
+        ];
+        sort_entries(&mut v);
+        let names: Vec<&str> = v.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Zeta", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("myxterm-files-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("report.txt"), "x").expect("write");
+        std::fs::write(dir.join("report (1).txt"), "x").expect("write");
+        assert_eq!(unique_local(&dir, "report.txt"), dir.join("report (2).txt"));
+        assert_eq!(unique_local(&dir, "new.log"), dir.join("new.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_only_affects_known_transfers() {
+        let c = Control::default();
+        c.register(1, 100);
+        assert!(!c.stopped(1));
+        c.cancel(1);
+        assert!(c.stopped(1));
+        c.finish(1);
+        c.cancel(1); // already finished: no entry is created, so the map stays bounded
+        assert!(c.transfers.lock().expect("lock").is_empty());
+        assert!(
+            c.batches.lock().expect("lock").is_empty(),
+            "a finished batch is forgotten"
+        );
+        c.register(2, 100);
+        c.closed.store(true, Ordering::Relaxed);
+        assert!(c.stopped(2), "dropping the handle stops running transfers");
+    }
+
+    // ---- Engine tests against the system's own `sftp-server` on stdio: no SSH, no network, no fixtures. ----
+
+    fn sftp_server() -> Option<PathBuf> {
+        [
+            "/usr/libexec/sftp-server",
+            "/usr/lib/openssh/sftp-server",
+            "/usr/lib/ssh/sftp-server",
+            "/usr/libexec/openssh/sftp-server",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+    }
+
+    struct Harness {
+        files: Files,
+        rx: std::sync::mpsc::Receiver<Event>,
+        dir: PathBuf,
+    }
+
+    impl Harness {
+        fn start(tag: &str) -> Option<Harness> {
+            Harness::with(tag, Options::default())
+        }
+
+        fn with(tag: &str, options: Options) -> Option<Harness> {
+            let Some(server) = sftp_server() else {
+                eprintln!("no sftp-server on this machine; engine test skipped");
+                return None;
+            };
+            let h = Harness::over(tag, Transport::Local(server), options);
+            assert!(matches!(h.next(), Event::Ready { .. }));
+            Some(h)
+        }
+
+        /// A fresh fixture folder and an engine on `transport`; no event consumed yet.
+        fn over(tag: &str, transport: Transport, options: Options) -> Harness {
+            let dir = std::env::temp_dir().join(format!("mx-files-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("remote")).expect("mkdir");
+            std::fs::create_dir_all(dir.join("local")).expect("mkdir");
+            let dir = dir.canonicalize().expect("canonical");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let files = Files::spawn(transport, tag.into(), options, move |e| {
+                let _ = tx.send(e);
+            });
+            Harness { files, rx, dir }
+        }
+
+        fn remote(&self) -> String {
+            self.dir.join("remote").display().to_string()
+        }
+
+        fn local(&self) -> PathBuf {
+            self.dir.join("local")
+        }
+
+        /// The next event that isn't progress.
+        fn next(&self) -> Event {
+            loop {
+                let e = self
+                    .rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("event in time");
+                if !matches!(
+                    e,
+                    Event::TransferProgress { .. }
+                        | Event::RemoteHost { .. }
+                        | Event::FolderProgress { .. }
+                ) {
+                    return e;
+                }
+            }
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn mkdir_lists_again_and_refuses_bad_names() {
+        let Some(h) = Harness::start("mkdir") else {
+            return;
+        };
+        h.files.mkdir(h.remote(), "logs", 7);
+        let Event::Listing {
+            generation,
+            entries,
+            ..
+        } = h.next()
+        else {
+            panic!("expected a listing after mkdir")
+        };
+        assert_eq!(generation, 7);
+        assert!(entries.iter().any(|e| e.name == "logs" && e.is_dir));
+        assert!(h.dir.join("remote/logs").is_dir());
+
+        for bad in ["..", "a/b", "", "logs"] {
+            h.files.mkdir(h.remote(), bad, 8);
+            assert!(
+                matches!(h.next(), Event::OperationFailed { .. }),
+                "{bad:?} must be refused"
+            );
+            assert!(matches!(h.next(), Event::Listing { generation: 8, .. }));
+        }
+        assert!(!h.dir.join("a").exists(), "no traversal outside the folder");
+    }
+
+    #[test]
+    fn listing_a_file_reports_not_a_directory() {
+        let Some(h) = Harness::start("notdir") else {
+            return;
+        };
+        std::fs::write(h.dir.join("remote/notes.txt"), b"12345").expect("write");
+        h.files.list(format!("{}/notes.txt", h.remote()), 3);
+        match h.next() {
+            Event::NotADirectory {
+                generation, size, ..
+            } => assert_eq!((generation, size), (3, 5)),
+            other => panic!("expected NotADirectory, got {other:?}"),
+        }
+        h.files.list(format!("{}/missing", h.remote()), 4);
+        assert!(matches!(h.next(), Event::Error { generation: 4, .. }));
+    }
+
+    #[test]
+    fn transfers_round_trip_and_cancel_without_leftovers() {
+        let Some(h) = Harness::start("xfer") else {
+            return;
+        };
+        // Upload, then download it back.
+        let src = h.dir.join("hello.txt");
+        std::fs::write(&src, b"hello from myxterm").expect("write");
+        let up = h.files.upload(src.clone(), h.remote());
+        match h.next() {
+            Event::TransferDone { id, bytes, .. } => assert_eq!((id, bytes), (up, 18)),
+            other => panic!("expected upload done, got {other:?}"),
+        }
+        let down = h
+            .files
+            .download(format!("{}/hello.txt", h.remote()), h.local());
+        match h.next() {
+            Event::TransferDone {
+                id,
+                local_or_remote,
+                ..
+            } => {
+                assert_eq!(id, down);
+                assert_eq!(
+                    std::fs::read(local_or_remote).expect("read"),
+                    b"hello from myxterm"
+                );
+            }
+            other => panic!("expected download done, got {other:?}"),
+        }
+
+        // A big transfer and a queued one, both cancelled at once: neither completes, no partial file remains.
+        let big = h.dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 48 << 20]).expect("write");
+        let a = h.files.upload(big.clone(), h.remote());
+        let b = h
+            .files
+            .download(format!("{}/hello.txt", h.remote()), h.local());
+        h.files.cancel(a);
+        h.files.cancel(b);
+        let mut cancelled = Vec::new();
+        for _ in 0..2 {
+            match h.next() {
+                Event::TransferCancelled { id, .. } => cancelled.push(id),
+                other => panic!("expected cancellation, got {other:?}"),
+            }
+        }
+        assert_eq!(cancelled, vec![a, b]);
+        let leftovers: Vec<_> = std::fs::read_dir(h.dir.join("remote"))
+            .expect("ls")
+            .chain(std::fs::read_dir(h.local()).expect("ls"))
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_temp_name(n) || n == "big.bin" || n == "hello (1).txt")
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+
+        // An (empty) folder is a folder transfer now (FTP_COMMANDER_R1 M1): it is created on the other side.
+        let folder = h.dir.join("folder");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        h.files.upload(folder, h.remote());
+        assert!(matches!(h.next(), Event::FolderDone { .. }));
+        assert!(h.dir.join("remote/folder").is_dir());
+
+        // Browsing still works while a transfer is queued behind nothing: a listing answers.
+        h.files.list(h.remote(), 9);
+        assert!(matches!(h.next(), Event::Listing { generation: 9, .. }));
+    }
+
+    #[test]
+    fn browsing_does_not_wait_behind_a_running_transfer() {
+        let Some(h) = Harness::start("concurrent") else {
+            return;
+        };
+        let big = h.dir.join("sparse.bin");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(256 << 20))
+            .expect("sparse file");
+        let id = h.files.upload(big, h.remote());
+        h.files.list(h.remote(), 11);
+        assert!(
+            matches!(h.next(), Event::Listing { generation: 11, .. }),
+            "the listing answers before the 256 MiB upload ends"
+        );
+        h.files.cancel(id);
+        assert!(matches!(h.next(), Event::TransferCancelled { .. }));
+    }
+
+    #[test]
+    fn connection_loss_is_reported_as_unavailable() {
+        let Some(h) = Harness::start("drop") else {
+            return;
+        };
+        h.files.kill_transport();
+        match h.next() {
+            Event::Unavailable { reason } => assert!(reason.contains("ended"), "{reason}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    // ---- XFER-002: temp + rename, verification, no partial files ----
+
+    impl Harness {
+        /// Temporary and set-aside files left anywhere in the fixture.
+        fn leftovers(&self) -> Vec<String> {
+            std::fs::read_dir(self.dir.join("remote"))
+                .expect("ls")
+                .chain(std::fs::read_dir(self.local()).expect("ls"))
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| is_temp_name(n))
+                .collect()
+        }
+
+        fn done(&self) -> (String, Verified, Commit) {
+            match self.next() {
+                Event::TransferDone {
+                    local_or_remote,
+                    verified,
+                    commit,
+                    ..
+                } => (local_or_remote, verified, commit),
+                other => panic!("expected TransferDone, got {other:?}"),
+            }
+        }
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::Digest;
+        hex(&sha2::Sha256::digest(data))
+    }
+
+    #[test]
+    fn temp_names_are_random_hidden_and_recognisable() {
+        let a = part_name("report.txt");
+        let b = part_name("report.txt");
+        assert_ne!(a, b, "every transfer has its own temporary name");
+        assert!(
+            a.starts_with(".report.txt.myxterm-") && a.ends_with(".part"),
+            "{a}"
+        );
+        assert!(is_temp_name(&a));
+        assert!(
+            !is_temp_name("report.txt.myxterm-part"),
+            "an old-style name is not ours"
+        );
+        assert!(!is_temp_name(".x.myxterm-zz.part"));
+        assert!(!is_temp_name("notes.part"));
+    }
+
+    #[test]
+    fn transfers_write_a_temp_file_then_link_into_place_and_keep_mtime() {
+        let Some(h) = Harness::start("temp") else {
+            return;
+        };
+        let src = h.dir.join("data.bin");
+        let data: Vec<u8> = (0..(3 * CHUNK as u32 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&src, &data).expect("write");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        set_mtime(&src, 1_600_000_000);
+
+        // SHA-256 is on by default where the server can run it (the local fixture can).
+        h.files.upload(src, h.remote());
+        let (at, verified, commit) = h.done();
+        assert_eq!(at, format!("{}/data.bin", h.remote()));
+        assert_eq!(
+            commit,
+            Commit::Link,
+            "a free name is committed with a hard link"
+        );
+        assert_eq!(verified, Verified::Sha256(sha256_hex(&data)));
+        let remote = h.dir.join("remote/data.bin");
+        assert_eq!(std::fs::read(&remote).expect("read"), data);
+        let m = std::fs::metadata(&remote).expect("stat");
+        assert_eq!(m.modified().expect("mtime"), old, "upload keeps the mtime");
+
+        h.files.set_checksum(false);
+        h.files
+            .download(format!("{}/data.bin", h.remote()), h.local());
+        let (at, verified, commit) = h.done();
+        assert_eq!(commit, Commit::Local);
+        assert_eq!(
+            verified,
+            Verified::Size {
+                checksum_unavailable: None
+            }
+        );
+        assert_eq!(std::fs::read(&at).expect("read"), data);
+        assert_eq!(
+            std::fs::metadata(&at)
+                .and_then(|m| m.modified())
+                .expect("mtime"),
+            old,
+            "download keeps the server's mtime"
+        );
+
+        // Issue #434: the time of the download instead, when asked for.
+        std::fs::remove_file(&at).expect("remove");
+        h.files.set_keep_dates(false);
+        h.files
+            .download(format!("{}/data.bin", h.remote()), h.local());
+        let (at, ..) = h.done();
+        assert_eq!(std::fs::read(&at).expect("read"), data);
+        let age = std::fs::metadata(&at)
+            .and_then(|m| m.modified())
+            .expect("mtime")
+            .elapsed()
+            .unwrap_or_default();
+        assert!(
+            age < Duration::from_secs(600),
+            "stamped now, not {age:?} ago"
+        );
+        assert!(h.leftovers().is_empty(), "left behind: {:?}", h.leftovers());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modes_are_kept_and_private_files_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(h) = Harness::start("modes") else {
+            return;
+        };
+        let key = h.dir.join("id_test");
+        std::fs::write(&key, b"secret").expect("write");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let script = h.dir.join("run.sh");
+        std::fs::write(&script, b"#!/bin/sh").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        for f in [&key, &script] {
+            h.files.upload(f.clone(), h.remote());
+            h.done();
+        }
+        let mode = |p: PathBuf| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(h.dir.join("remote/id_test")), 0o600);
+        assert_eq!(mode(h.dir.join("remote/run.sh")), 0o755);
+        h.files
+            .download(format!("{}/id_test", h.remote()), h.local());
+        let (at, ..) = h.done();
+        assert_eq!(
+            mode(PathBuf::from(at)),
+            0o600,
+            "a private file stays private locally"
+        );
+
+        // Overwriting keeps the replaced file's mode (M3).
+        std::fs::set_permissions(
+            h.dir.join("remote/run.sh"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod");
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        std::fs::write(&script, b"#!/bin/sh\necho v2").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        h.files.upload(script, h.remote());
+        h.done();
+        assert_eq!(mode(h.dir.join("remote/run.sh")), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwriting_a_symlink_replaces_its_target_not_the_link() {
+        let Some(h) = Harness::start("link") else {
+            return;
+        };
+        std::fs::create_dir_all(h.dir.join("remote/available")).expect("mkdir");
+        std::fs::write(h.dir.join("remote/available/site.conf"), b"old").expect("write");
+        std::os::unix::fs::symlink("available/site.conf", h.dir.join("remote/site.conf"))
+            .expect("symlink");
+        let src = h.dir.join("site.conf");
+        std::fs::write(&src, b"new config").expect("write");
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        h.files.upload(src, h.remote());
+        let (at, ..) = h.done();
+        assert_eq!(at, format!("{}/available/site.conf", h.remote()));
+        assert!(
+            std::fs::symlink_metadata(h.dir.join("remote/site.conf"))
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "the link survives"
+        );
+        assert_eq!(h.remote_file("available/site.conf"), b"new config");
+    }
+
+    #[test]
+    fn checksums_verify_both_directions_including_empty_and_odd_names() {
+        let Some(h) = Harness::start("sha") else {
+            return;
+        };
+        for (name, data) in [
+            ("empty", Vec::new()),
+            ("one byte", vec![0x42]),
+            ("it's $(echo x) `ok` \"q\" ü.bin", vec![9u8; 70_000]),
+        ] {
+            let src = h.dir.join(name);
+            std::fs::write(&src, &data).expect("write");
+            h.files.upload(src, h.remote());
+            let (_, verified, _) = h.done();
+            assert_eq!(
+                verified,
+                Verified::Sha256(sha256_hex(&data)),
+                "upload {name:?}"
+            );
+            h.files
+                .download(format!("{}/{name}", h.remote()), h.local());
+            let (at, verified, _) = h.done();
+            assert_eq!(
+                verified,
+                Verified::Sha256(sha256_hex(&data)),
+                "download {name:?}"
+            );
+            assert_eq!(std::fs::read(at).expect("read"), data);
+        }
+        assert!(h.leftovers().is_empty());
+        assert!(
+            !h.dir.join("x").exists(),
+            "the name was never run as a command"
+        );
+    }
+
+    #[test]
+    fn existing_files_with_temp_like_names_are_never_touched() {
+        let Some(h) = Harness::start("stale") else {
+            return;
+        };
+        // B1: a file that looks like a temporary file (old style, or ours from a crash) is never deleted or reused.
+        let old_style = h.dir.join("remote/a.txt.myxterm-part");
+        std::fs::write(&old_style, b"someone's file").expect("write");
+        let ours = h.dir.join(format!("remote/{}", part_name("a.txt")));
+        std::fs::write(&ours, b"leftover").expect("write");
+        let victim = h.dir.join("victim");
+        std::fs::write(&victim, b"precious").expect("write");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, h.dir.join("remote/.a.txt.myxterm-part"))
+            .expect("symlink");
+        let src = h.dir.join("a.txt");
+        std::fs::write(&src, b"new").expect("write");
+        h.files.upload(src, h.remote());
+        h.done();
+        assert_eq!(h.remote_file("a.txt"), b"new");
+        assert_eq!(std::fs::read(&old_style).expect("read"), b"someone's file");
+        assert_eq!(std::fs::read(&ours).expect("read"), b"leftover");
+        assert_eq!(std::fs::read(&victim).expect("read"), b"precious");
+    }
+
+    /// B1: two engines (two tabs) downloading the same name into one folder, and uploading the same name into one
+    /// remote folder, at the same time: each result holds exactly its own source's bytes.
+    #[test]
+    fn concurrent_transfers_of_one_name_never_mix() {
+        let (Some(a), Some(b)) = (Harness::start("mix-a"), Harness::start("mix-b")) else {
+            return;
+        };
+        let big = |seed: u8| -> Vec<u8> {
+            (0..(6usize << 20))
+                .map(|i| (i as u8).wrapping_mul(seed))
+                .collect()
+        };
+        let (da, db) = (big(3), big(7));
+        std::fs::write(a.dir.join("remote/syslog"), &da).expect("write");
+        std::fs::write(b.dir.join("remote/syslog"), &db).expect("write");
+        for h in [&a, &b] {
+            h.files.set_conflict_policy(ConflictPolicy::Rename);
+        }
+        // Same local folder for both.
+        let shared = a.local();
+        a.files
+            .download(format!("{}/syslog", a.remote()), shared.clone());
+        b.files
+            .download(format!("{}/syslog", b.remote()), shared.clone());
+        let (pa, ..) = a.done();
+        let (pb, ..) = b.done();
+        assert_ne!(pa, pb);
+        assert_eq!(std::fs::read(&pa).expect("read"), da, "tab A got A's bytes");
+        assert_eq!(std::fs::read(&pb).expect("read"), db, "tab B got B's bytes");
+
+        // Two uploads of one name into one remote folder (A's remote).
+        let (ua, ub) = (a.dir.join("u.bin"), b.dir.join("u.bin"));
+        std::fs::write(&ua, &da).expect("write");
+        std::fs::write(&ub, &db).expect("write");
+        a.files.upload(ua, a.remote());
+        b.files.upload(ub, a.remote());
+        let (ra, ..) = a.done();
+        let (rb, ..) = b.done();
+        assert_ne!(ra, rb);
+        assert_eq!(std::fs::read(&ra).expect("read"), da);
+        assert_eq!(std::fs::read(&rb).expect("read"), db);
+        assert!(a.leftovers().is_empty() && b.leftovers().is_empty());
+    }
+
+    #[test]
+    fn local_commit_never_clobbers_a_file_that_appeared() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let dir = std::env::temp_dir().join(format!("mx-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let part = dir.join(part_name("f"));
+        let target = dir.join("f");
+        std::fs::write(&part, b"downloaded").expect("write");
+        std::fs::write(&target, b"someone else's").expect("write");
+        let r = rt.block_on(commit_local(&part, &target, false));
+        assert!(r.is_err(), "must not clobber");
+        assert_eq!(std::fs::read(&target).expect("read"), b"someone else's");
+        // With the user's explicit overwrite it is an atomic replace.
+        rt.block_on(commit_local(&part, &target, true))
+            .expect("replace");
+        assert_eq!(std::fs::read(&target).expect("read"), b"downloaded");
+        assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksum_output_parsing_and_the_script_needs_no_quoting() {
+        let h = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(
+            parse_sha256(format!("{h}  /x/y\n").as_bytes()).as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            parse_sha256(format!("\\{}  /x\\ny\n", h.to_uppercase()).as_bytes()).as_deref(),
+            Some(h)
+        );
+        assert_eq!(parse_sha256(b"sha256sum: not found\n"), None);
+        assert_eq!(
+            parse_sha256(b"\x00\x00\x00\x05\x02"),
+            None,
+            "sftp-server noise"
+        );
+        assert_eq!(parse_sha256(b""), None);
+        for bad in ['\'', '\\', '!', '\n'] {
+            assert!(!HASH_SCRIPT.contains(bad), "{bad:?} would need quoting");
+        }
+    }
+
+    #[test]
+    fn term_folder_script_needs_no_quoting() {
+        for bad in ['\'', '\\', '!', '\n'] {
+            assert!(
+                !TERM_FOLDER_SCRIPT.contains(bad),
+                "{bad:?} would need quoting"
+            );
+        }
+    }
+
+    #[test]
+    fn term_folder_answer_is_validated() {
+        use TermFolder::*;
+        let p = |b: &[u8]| parse_term_folder(b);
+        assert_eq!(p(b"bash\n/var/log"), Here("/var/log".into()));
+        assert_eq!(p(b"vim\n/opt/My Files"), Here("/opt/My Files".into()));
+        assert_eq!(p(b"bash\n/"), Here("/".into()));
+        // A remote client or container: the terminal is somewhere else.
+        assert_eq!(p(b"ssh\n/home/admin"), Elsewhere("ssh".into()));
+        assert_eq!(p(b"telnet\n/"), Elsewhere("telnet".into()));
+        // A multiplexer's own folder says nothing about the shell inside it.
+        assert_eq!(p(b"tmux: client\n/root"), Unknown);
+        // Remote data: anything odd is ignored.
+        for bad in [
+            &b""[..],
+            b"bash",
+            b"bash\nrelative/path",
+            b"bash\n/tmp/gone (deleted)",
+            b"bash\n/a/../etc",
+            b"bash\n/a\nb",
+            b"bash\n/a\x1b[31m",
+            "bash\n/a\u{202e}b".as_bytes(),
+            b"\n/tmp",
+            b"bash\n/\xff",
+        ] {
+            assert_eq!(p(bad), Unknown, "{bad:?}");
+        }
+        let long = format!("bash\n/{}", "a".repeat(5000));
+        assert_eq!(p(long.as_bytes()), Unknown);
+    }
+
+    #[test]
+    fn remote_hostname_is_reported_and_validated() {
+        assert_eq!(
+            parse_hostname(b"Web01.example.com\n").as_deref(),
+            Some("web01.example.com")
+        );
+        assert_eq!(parse_hostname(b"box\nsecond line"), Some("box".into()));
+        assert_eq!(
+            parse_hostname(b"\x00\x00\x00\x05\x02"),
+            None,
+            "sftp-server noise"
+        );
+        assert_eq!(parse_hostname(b"evil host"), None);
+        assert_eq!(parse_hostname(b""), None);
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _files = Files::spawn(
+            Transport::Local(server),
+            "host".into(),
+            Options::default(),
+            move |e| {
+                let _ = tx.send(e);
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut name = None;
+        while name.is_none() && std::time::Instant::now() < deadline {
+            if let Ok(Event::RemoteHost { name: n }) = rx.recv_timeout(Duration::from_millis(200)) {
+                name = Some(n);
+            }
+        }
+        let local = std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .and_then(|o| parse_hostname(&o.stdout));
+        assert_eq!(name, local, "the bound host's own name");
+    }
+
+    // ---- SFTP-004: rename, delete, chmod ----
+
+    #[test]
+    fn rename_never_replaces_and_rejects_paths() {
+        let Some(h) = Harness::start("op-rename") else {
+            return;
+        };
+        std::fs::write(h.dir.join("remote/a.txt"), b"a").expect("write");
+        std::fs::write(h.dir.join("remote/b.txt"), b"b").expect("write");
+        let rename = |from: &str, to: &str| Op::Rename {
+            from: from.into(),
+            to: to.into(),
+        };
+        h.files.operate(h.remote(), rename("a.txt", "b.txt"), 1);
+        assert!(matches!(h.next(), Event::OperationFailed { .. }));
+        assert!(matches!(h.next(), Event::Listing { generation: 1, .. }));
+        assert_eq!(h.remote_file("b.txt"), b"b", "existing target untouched");
+        h.files.operate(h.remote(), rename("a.txt", "../escape"), 2);
+        assert!(matches!(h.next(), Event::OperationFailed { .. }));
+        h.next();
+        h.files.operate(h.remote(), rename("a.txt", "c d.txt"), 3);
+        let Event::Listing { entries, .. } = h.next() else {
+            panic!("listing")
+        };
+        assert!(entries.iter().any(|e| e.name == "c d.txt"));
+        assert!(!h.dir.join("escape").exists());
+    }
+
+    #[test]
+    fn delete_counts_first_removes_links_not_targets_and_needs_recursive_for_folders() {
+        let Some(h) = Harness::start("op-delete") else {
+            return;
+        };
+        let tree = h.dir.join("remote/tree");
+        std::fs::create_dir_all(tree.join("sub/deeper")).expect("mkdir");
+        std::fs::write(tree.join("f1"), b"1").expect("write");
+        std::fs::write(tree.join("sub/f2"), b"2").expect("write");
+        let outside = h.dir.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::fs::write(outside.join("keep"), b"keep").expect("write");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, tree.join("link")).expect("symlink");
+
+        h.files.count(h.remote(), vec!["tree".into()], 5);
+        match h.next() {
+            Event::Counted {
+                generation,
+                items,
+                truncated,
+            } => {
+                let expected = if cfg!(unix) { 6 } else { 5 };
+                assert_eq!((generation, items, truncated), (5, expected, false));
+            }
+            other => panic!("expected Counted, got {other:?}"),
+        }
+
+        let delete = |recursive| Op::Delete {
+            items: vec![DeleteItem::new("tree", true)],
+            recursive,
+        };
+        h.files.operate(h.remote(), delete(false), 6);
+        assert!(
+            matches!(h.next(), Event::OperationFailed { .. }),
+            "not empty"
+        );
+        h.next();
+        assert!(tree.exists());
+        h.files.operate(h.remote(), delete(true), 7);
+        assert!(matches!(h.next(), Event::Listing { generation: 7, .. }));
+        assert!(!tree.exists());
+        assert_eq!(
+            std::fs::read(outside.join("keep")).expect("read"),
+            b"keep",
+            "link target kept"
+        );
+    }
+
+    /// M4: a folder reached through a link (or swapped for one) is refused, not followed; the cap holds while deleting.
+    #[cfg(unix)]
+    #[test]
+    fn recursive_delete_never_descends_through_a_link() {
+        let Some(h) = Harness::start("op-swap") else {
+            return;
+        };
+        let outside = h.dir.join("outside");
+        std::fs::create_dir_all(outside.join("sub")).expect("mkdir");
+        std::fs::write(outside.join("sub/keep"), b"keep").expect("write");
+        std::os::unix::fs::symlink(&outside, h.dir.join("remote/linkdir")).expect("symlink");
+        h.files.operate(
+            format!("{}/linkdir", h.remote()),
+            Op::Delete {
+                items: vec![DeleteItem::new("sub", true)],
+                recursive: true,
+            },
+            1,
+        );
+        match h.next() {
+            Event::OperationFailed { message } => {
+                assert!(message.contains("link"), "{message}")
+            }
+            e => panic!("expected a refusal, got {e:?}"),
+        }
+        assert_eq!(
+            std::fs::read(outside.join("sub/keep")).expect("read"),
+            b"keep"
+        );
+        // chmod on a link is refused too (SETSTAT would change the target).
+        h.next();
+        h.files.operate(
+            h.remote(),
+            Op::Chmod {
+                name: "linkdir".into(),
+                mode: 0o777,
+            },
+            2,
+        );
+        assert!(matches!(h.next(), Event::OperationFailed { .. }));
+    }
+
+    #[test]
+    fn chmod_sets_only_permission_bits() {
+        let Some(h) = Harness::start("op-chmod") else {
+            return;
+        };
+        let f = h.dir.join("remote/run.sh");
+        std::fs::write(&f, b"#!/bin/sh").expect("write");
+        h.files.operate(
+            h.remote(),
+            Op::Chmod {
+                name: "run.sh".into(),
+                mode: 0o100755,
+            },
+            1,
+        );
+        let Event::Listing { entries, .. } = h.next() else {
+            panic!("listing")
+        };
+        let e = entries.iter().find(|e| e.name == "run.sh").expect("entry");
+        assert_eq!(e.permissions.map(|p| p & 0o7777), Some(0o755));
+    }
+
+    #[test]
+    fn open_terminal_here_command_is_constant_plus_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"/var/log/."), "L3Zhci9sb2cvLg==");
+        for bad in ['\'', '\\', '!', '\n'] {
+            assert!(
+                !TERMINAL_HERE_SCRIPT.contains(bad),
+                "{bad:?} would need quoting"
+            );
+        }
+        let cmd = terminal_here_command("/srv/x';id;'").expect("cmd");
+        let (constant, word) = cmd.rsplit_once(' ').expect("two parts");
+        assert_eq!(constant, format!("exec sh -c '{TERMINAL_HERE_SCRIPT}' sh"));
+        assert!(
+            word.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        );
+        assert_eq!(terminal_here_command("relative"), None);
+        assert_eq!(terminal_here_command("-rf"), None);
+        assert_eq!(terminal_here_command("/a\0b"), None);
+    }
+
+    /// B2: the command lands in exactly the hostile-named folder under every login shell installed here (sh, bash,
+    /// zsh, dash, tcsh, fish, busybox sh), and nothing in the name ever runs.
+    #[cfg(unix)]
+    #[test]
+    fn open_terminal_here_is_data_safe_under_every_installed_login_shell() {
+        let root = std::env::temp_dir().join(format!("mx-term-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let root = root.canonicalize().expect("canonical");
+        // `$SHELL` for the opened pane: prints where it started, then exits.
+        let probe = root.join("probe.sh");
+        std::fs::write(&probe, "#!/bin/sh\npwd -P > \"$MX_OUT\"\n").expect("write");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let names = [
+            "plain",
+            "with space",
+            "it's",
+            "back\\slash",
+            r"x\';id;\'",
+            "$(touch PWNED)",
+            "`touch PWNED`",
+            "-leading-dash",
+            "new\nline",
+            "trailing-newline\n",
+            "ü проект",
+            "semi;colon && echo PWNED",
+        ];
+        let mut shells: Vec<Vec<String>> =
+            ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/tcsh"]
+                .iter()
+                .filter(|s| std::path::Path::new(s).exists())
+                .map(|s| vec![s.to_string()])
+                .collect();
+        for (name, args) in [("fish", vec![]), ("busybox", vec!["sh".to_string()])] {
+            match std::process::Command::new("which").arg(name).output() {
+                Ok(o) if o.status.success() => {
+                    let mut v = vec![String::from_utf8_lossy(&o.stdout).trim().to_string()];
+                    v.extend(args);
+                    shells.push(v);
+                }
+                _ => eprintln!("{name} not installed; not tested here"),
+            }
+        }
+        for shell in &shells {
+            for name in names {
+                let dir = root.join(name);
+                std::fs::create_dir_all(&dir).expect("mkdir");
+                let out = root.join("out");
+                let _ = std::fs::remove_file(&out);
+                let cmd = terminal_here_command(&dir.display().to_string()).expect("cmd");
+                let status = std::process::Command::new(&shell[0])
+                    .args(&shell[1..])
+                    .arg("-c")
+                    .arg(&cmd)
+                    .current_dir(&root)
+                    .env("SHELL", &probe)
+                    .env("MX_OUT", &out)
+                    .status()
+                    .expect("run shell");
+                assert!(status.success(), "{shell:?} {name:?}");
+                let landed = std::fs::read_to_string(&out).expect("probe output");
+                assert_eq!(
+                    landed.strip_suffix('\n').unwrap_or(&landed),
+                    dir.display().to_string(),
+                    "{shell:?} {name:?}"
+                );
+                assert!(
+                    !root.join("PWNED").exists(),
+                    "{shell:?} ran part of {name:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_names_are_safe_on_every_platform() {
+        assert_eq!(local_name("report.txt").as_deref(), Some("report.txt"));
+        assert_eq!(local_name(".."), None);
+        assert_eq!(local_name("a/b"), None);
+        assert_eq!(local_name(""), None);
+        assert_eq!(windows_safe_name("a:b?.txt").as_deref(), Some("a_b_.txt"));
+        assert_eq!(windows_safe_name("..\\evil").as_deref(), Some(".._evil"));
+        assert_eq!(windows_safe_name("CON").as_deref(), Some("_CON"));
+        assert_eq!(windows_safe_name("lpt1.log").as_deref(), Some("_lpt1.log"));
+        // Device names Windows also opens as devices (a server can name a file anything).
+        for (name, safe) in [
+            ("CON .txt", "_CON .txt"),
+            ("nul  .tar.gz", "_nul  .tar.gz"),
+            ("COM0", "_COM0"),
+            ("lpt0.txt", "_lpt0.txt"),
+            ("COM¹", "_COM¹"),
+            ("LPT³.log", "_LPT³.log"),
+            ("CONIN$", "_CONIN$"),
+            ("conout$.txt", "_conout$.txt"),
+        ] {
+            assert_eq!(windows_safe_name(name).as_deref(), Some(safe), "{name}");
+        }
+        // Not devices: longer stems, other characters, a device name later in the name.
+        for name in [
+            "CONSOLE",
+            "COM10",
+            "LPT",
+            "COMX.txt",
+            "my.CON",
+            "AUXILIARY.doc",
+            "COM1a",
+        ] {
+            assert_eq!(windows_safe_name(name).as_deref(), Some(name), "{name}");
+        }
+        assert_eq!(
+            windows_safe_name("trailing. ").as_deref(),
+            Some("trailing__")
+        );
+        assert_eq!(numbered("report.txt", 2), "report (2).txt");
+        assert_eq!(numbered(".bashrc", 1), ".bashrc (1)");
+        assert_eq!(numbered("archive", 3), "archive (3)");
+    }
+
+    // ---- XFER-102: conflict policy ----
+
+    fn set_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)))
+            .expect("mtime");
+    }
+
+    impl Harness {
+        /// A local source file and an existing remote file with the same name.
+        fn clash(&self, name: &str, mine: &[u8], theirs: &[u8]) -> PathBuf {
+            let src = self.dir.join(name);
+            std::fs::write(&src, mine).expect("write");
+            std::fs::write(self.dir.join("remote").join(name), theirs).expect("write");
+            src
+        }
+
+        fn remote_file(&self, name: &str) -> Vec<u8> {
+            std::fs::read(self.dir.join("remote").join(name)).unwrap_or_default()
+        }
+
+        fn conflict(&self) -> (u64, String, u64, u64) {
+            match self.next() {
+                Event::Conflict {
+                    id,
+                    target,
+                    local_size,
+                    remote_size,
+                    ..
+                } => (id, target, local_size, remote_size),
+                other => panic!("expected Conflict, got {other:?}"),
+            }
+        }
+
+        fn skipped(&self) -> u64 {
+            match self.next() {
+                Event::TransferSkipped { id, .. } => id,
+                other => panic!("expected TransferSkipped, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn upload_conflicts_ask_by_default_and_each_answer_lands_right() {
+        let Some(h) = Harness::start("conflict-up") else {
+            return;
+        };
+        let src = h.clash("c.txt", b"mine!", b"old");
+
+        // Ask is the default; while the question waits, browsing still answers.
+        let id = h.files.upload(src.clone(), h.remote());
+        let (cid, target, local_size, remote_size) = h.conflict();
+        assert_eq!((cid, local_size, remote_size), (id, 5, 3));
+        assert_eq!(target, format!("{}/c.txt", h.remote()));
+        h.files.list(h.remote(), 21);
+        assert!(matches!(h.next(), Event::Listing { generation: 21, .. }));
+        h.files.resolve(id, ConflictChoice::Skip, false);
+        assert_eq!(h.skipped(), id);
+        assert_eq!(
+            h.remote_file("c.txt"),
+            b"old",
+            "skip keeps the server's file"
+        );
+
+        // Rename keeps both.
+        let id = h.files.upload(src.clone(), h.remote());
+        h.conflict();
+        h.files.resolve(id, ConflictChoice::Rename, false);
+        let (at, _, commit) = h.done();
+        assert_eq!(at, format!("{}/c (1).txt", h.remote()));
+        assert_eq!(commit, Commit::Link);
+        assert_eq!(h.remote_file("c (1).txt"), b"mine!");
+        assert_eq!(h.remote_file("c.txt"), b"old");
+
+        // Overwrite replaces atomically with posix-rename.
+        let id = h.files.upload(src.clone(), h.remote());
+        h.conflict();
+        h.files.resolve(id, ConflictChoice::Overwrite, false);
+        let (_, _, commit) = h.done();
+        assert_eq!(commit, Commit::PosixRename);
+        assert_eq!(h.remote_file("c.txt"), b"mine!");
+
+        // Newer only: the server's copy is newer → skipped; older → replaced.
+        std::fs::write(&src, b"v2").expect("write");
+        set_mtime(&src, 1_700_000_000);
+        set_mtime(&h.dir.join("remote/c.txt"), 1_800_000_000);
+        let id = h.files.upload(src.clone(), h.remote());
+        h.conflict();
+        h.files.resolve(id, ConflictChoice::NewerOnly, false);
+        assert_eq!(h.skipped(), id);
+        assert_eq!(h.remote_file("c.txt"), b"mine!");
+        set_mtime(&h.dir.join("remote/c.txt"), 1_600_000_000);
+        let id = h.files.upload(src, h.remote());
+        h.conflict();
+        h.files.resolve(id, ConflictChoice::NewerOnly, false);
+        h.done();
+        assert_eq!(h.remote_file("c.txt"), b"v2");
+        assert!(h.leftovers().is_empty(), "left behind: {:?}", h.leftovers());
+    }
+
+    /// M1: an answer covers the file the question showed. If that file changes before the answer is applied, the
+    /// user is asked again with the new size; nothing is replaced on the old answer.
+    #[test]
+    fn overwrite_applies_only_to_the_file_that_was_shown() {
+        let Some(h) = Harness::start("conflict-stale") else {
+            return;
+        };
+        let src = h.clash("s.txt", b"mine", b"theirs");
+        let id = h.files.upload(src, h.remote());
+        let (_, _, _, shown) = h.conflict();
+        assert_eq!(shown, 6);
+        // A colleague saves a new version while the question is open.
+        std::fs::write(h.dir.join("remote/s.txt"), b"colleague's newer save").expect("write");
+        h.files.resolve(id, ConflictChoice::Overwrite, false);
+        let (again, _, _, now) = h.conflict();
+        assert_eq!((again, now), (id, 22), "asked again about the changed file");
+        assert_eq!(h.remote_file("s.txt"), b"colleague's newer save");
+        h.files.resolve(id, ConflictChoice::Overwrite, false);
+        h.done();
+        assert_eq!(h.remote_file("s.txt"), b"mine");
+    }
+
+    /// M7: a question doesn't hold up the queue: a later transfer without a conflict finishes first.
+    #[test]
+    fn an_unanswered_conflict_does_not_stall_other_transfers() {
+        let Some(h) = Harness::start("conflict-park") else {
+            return;
+        };
+        let clash = h.clash("x.txt", b"new", b"old");
+        let free = h.dir.join("free.txt");
+        std::fs::write(&free, b"no conflict").expect("write");
+        let waiting = h.files.upload(clash, h.remote());
+        let other = h.files.upload(free, h.remote());
+        let (cid, ..) = h.conflict();
+        assert_eq!(cid, waiting);
+        match h.next() {
+            Event::TransferDone { id, .. } => assert_eq!(id, other, "overtook the question"),
+            e => panic!("expected the free upload to finish, got {e:?}"),
+        }
+        h.files.resolve(waiting, ConflictChoice::Overwrite, false);
+        h.done();
+        assert_eq!(h.remote_file("x.txt"), b"new");
+    }
+
+    #[test]
+    fn download_conflicts_use_the_same_policy() {
+        let Some(h) = Harness::start("conflict-down") else {
+            return;
+        };
+        std::fs::write(h.dir.join("remote/d.txt"), b"server").expect("write");
+        std::fs::write(h.local().join("d.txt"), b"local!").expect("write");
+        let id = h.files.download(format!("{}/d.txt", h.remote()), h.local());
+        let (_, target, local_size, remote_size) = h.conflict();
+        assert_eq!(target, h.local().join("d.txt").display().to_string());
+        assert_eq!((local_size, remote_size), (6, 6));
+        h.files.resolve(id, ConflictChoice::Rename, false);
+        let (at, ..) = h.done();
+        assert_eq!(PathBuf::from(&at), h.local().join("d (1).txt"));
+        assert_eq!(
+            std::fs::read(h.local().join("d.txt")).expect("read"),
+            b"local!"
+        );
+
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        h.files.download(format!("{}/d.txt", h.remote()), h.local());
+        h.done();
+        assert_eq!(
+            std::fs::read(h.local().join("d.txt")).expect("read"),
+            b"server"
+        );
+        assert!(h.leftovers().is_empty());
+    }
+
+    #[test]
+    fn apply_to_all_covers_the_rest_of_the_batch_only() {
+        let Some(h) = Harness::start("conflict-all") else {
+            return;
+        };
+        let srcs: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| h.clash(n, b"new", b"old"))
+            .collect();
+        let ids = h.files.upload_batch(srcs.clone(), h.remote());
+        // Every conflict of the batch is asked (the queue doesn't stop at the first one) …
+        let asked: Vec<u64> = (0..3).map(|_| h.conflict().0).collect();
+        assert_eq!(asked, ids);
+        // … and one answer with "apply to all" settles all of them.
+        h.files.resolve(ids[0], ConflictChoice::Skip, true);
+        let mut skipped: Vec<u64> = (0..3).map(|_| h.skipped()).collect();
+        skipped.sort_unstable();
+        assert_eq!(skipped, ids);
+        // A new batch asks again.
+        let ids = h.files.upload_batch(srcs, h.remote());
+        let asked: Vec<u64> = (0..3).map(|_| h.conflict().0).collect();
+        assert_eq!(asked, ids);
+        h.files.resolve(ids[0], ConflictChoice::Overwrite, false);
+        h.done();
+        h.files.cancel(ids[2]);
+        assert!(matches!(h.next(), Event::TransferCancelled { .. }));
+        h.files.resolve(ids[1], ConflictChoice::Overwrite, true);
+        h.done();
+        assert_eq!(
+            (h.remote_file("a"), h.remote_file("b"), h.remote_file("c")),
+            (b"new".to_vec(), b"new".to_vec(), b"old".to_vec())
+        );
+    }
+
+    /// Drag-out (SFTP-108): items whose destinations arrive one by one still form one batch. Each existing name is
+    /// asked about, one "apply to all" answer settles the rest of that batch, and a new batch asks again.
+    #[test]
+    fn download_in_shares_one_batch_across_calls() {
+        let Some(h) = Harness::start("download-in-batch") else {
+            return;
+        };
+        for n in ["a", "b", "c"] {
+            std::fs::write(h.dir.join("remote").join(n), b"server").expect("write");
+            std::fs::write(h.local().join(n), b"local").expect("write");
+        }
+        let batch = h.files.begin_batch();
+        let ids: Vec<u64> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                h.files.download_in(
+                    batch,
+                    format!("{}/{n}", h.remote()),
+                    h.local(),
+                    Mode::Copy,
+                    ExistingFolder::KeepBoth,
+                )
+            })
+            .collect();
+        let asked: Vec<u64> = (0..3).map(|_| h.conflict().0).collect();
+        assert_eq!(asked, ids);
+        h.files.resolve(ids[0], ConflictChoice::Skip, true);
+        let mut skipped: Vec<u64> = (0..3).map(|_| h.skipped()).collect();
+        skipped.sort_unstable();
+        assert_eq!(skipped, ids);
+        // Another batch is another scope: it asks again.
+        let other = h.files.begin_batch();
+        let id = h.files.download_in(
+            other,
+            format!("{}/a", h.remote()),
+            h.local(),
+            Mode::Copy,
+            ExistingFolder::KeepBoth,
+        );
+        assert_eq!(h.conflict().0, id);
+        h.files.resolve(id, ConflictChoice::Skip, false);
+        assert_eq!(h.skipped(), id);
+        for n in ["a", "b", "c"] {
+            assert_eq!(std::fs::read(h.local().join(n)).expect("read"), b"local");
+        }
+        assert!(h.leftovers().is_empty(), "{:?}", h.leftovers());
+    }
+
+    /// Drag-out (SFTP-108): a download into a dropped-on folder that is cancelled, or whose connection goes away,
+    /// leaves no temporary file there and nothing under the final name.
+    #[test]
+    fn download_in_cancelled_or_dropped_leaves_no_temp_files() {
+        for drop_engine in [false, true] {
+            let Some(server) = sftp_server() else {
+                eprintln!("no sftp-server on this machine; engine test skipped");
+                return;
+            };
+            // Not the Harness: this test drops the engine and then looks at the folder.
+            let dir = std::env::temp_dir().join(format!(
+                "mx-files-download-in-stop-{drop_engine}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("remote")).expect("mkdir");
+            std::fs::create_dir_all(dir.join("local")).expect("mkdir");
+            let dir = dir.canonicalize().expect("canonical");
+            let local = dir.join("local");
+            std::fs::File::create(dir.join("remote/big.bin"))
+                .and_then(|f| f.set_len(1 << 30))
+                .expect("sparse file");
+            // Removes the fixture even when an assertion fails (the copy may be large).
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(dir.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let files = Files::spawn(
+                Transport::Local(server),
+                "download-in-stop".into(),
+                Options::default(),
+                move |e| {
+                    let _ = tx.send(e);
+                },
+            );
+            let batch = files.begin_batch();
+            let id = files.download_in(
+                batch,
+                dir.join("remote/big.bin").display().to_string(),
+                local.clone(),
+                Mode::Copy,
+                ExistingFolder::KeepBoth,
+            );
+            loop {
+                match rx.recv_timeout(Duration::from_secs(20)).expect("event") {
+                    Event::TransferProgress { id: p, .. } if p == id => break,
+                    Event::TransferDone { .. } => panic!("finished before it could be stopped"),
+                    _ => {}
+                }
+            }
+            if drop_engine {
+                drop(files);
+            } else {
+                files.cancel(id);
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(20)).expect("event") {
+                        Event::TransferCancelled { id: c, .. } if c == id => break,
+                        Event::TransferDone { .. } => panic!("finished after the cancel"),
+                        _ => {}
+                    }
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !temp_files_under(&local).is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                temp_files_under(&local).is_empty(),
+                "{:?}",
+                temp_files_under(&local)
+            );
+            assert!(!local.join("big.bin").exists());
+        }
+    }
+
+    #[test]
+    fn cancelling_a_question_or_dropping_the_handle_writes_nothing() {
+        let Some(h) = Harness::start("conflict-cancel") else {
+            return;
+        };
+        let src = h.clash("q.txt", b"new", b"old");
+        let id = h.files.upload(src.clone(), h.remote());
+        h.conflict();
+        h.files.cancel(id);
+        assert!(matches!(h.next(), Event::TransferCancelled { .. }));
+        // An answer after the cancel is ignored.
+        h.files.resolve(id, ConflictChoice::Overwrite, false);
+        h.files.list(h.remote(), 3);
+        assert!(matches!(h.next(), Event::Listing { generation: 3, .. }));
+        assert_eq!(h.remote_file("q.txt"), b"old");
+        assert!(h.leftovers().is_empty());
+    }
+
+    fn fallback(tag: &str, fail: Fail) -> Option<Harness> {
+        Harness::with(
+            tag,
+            Options {
+                posix_rename: false,
+                fail,
+                ..Options::default()
+            },
+        )
+    }
+
+    #[test]
+    fn replacing_without_posix_rename_uses_the_fallback_and_reports_it() {
+        let Some(h) = fallback("conflict-fallback", Fail::default()) else {
+            return;
+        };
+        let src = h.clash("r.txt", b"replacement", b"original");
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        h.files.upload(src, h.remote());
+        let (_, _, commit) = h.done();
+        assert_eq!(commit, Commit::ReplaceFallback);
+        assert_eq!(h.remote_file("r.txt"), b"replacement");
+        assert!(h.leftovers().is_empty(), "left behind: {:?}", h.leftovers());
+    }
+
+    /// M2: a failed second rename puts the old file back and says so.
+    #[test]
+    fn a_failed_replace_restores_the_old_file() {
+        let fail = Fail {
+            second_rename: true,
+            restore: false,
+        };
+        let Some(h) = fallback("fallback-restore", fail) else {
+            return;
+        };
+        let src = h.clash("r.txt", b"replacement", b"original");
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        h.files.upload(src, h.remote());
+        match h.next() {
+            Event::TransferFailed { message, .. } => {
+                assert!(message.contains("old file is back"), "{message}")
+            }
+            e => panic!("expected failure, got {e:?}"),
+        }
+        assert_eq!(h.remote_file("r.txt"), b"original");
+        assert!(h.leftovers().is_empty(), "left behind: {:?}", h.leftovers());
+    }
+
+    /// M2: when putting the old file back fails too, nothing is deleted and the message says where both files are.
+    #[test]
+    fn a_failed_restore_keeps_both_files_and_says_where() {
+        let fail = Fail {
+            second_rename: true,
+            restore: true,
+        };
+        let Some(h) = fallback("fallback-lost", fail) else {
+            return;
+        };
+        let src = h.clash("r.txt", b"replacement", b"original");
+        h.files.set_conflict_policy(ConflictPolicy::Overwrite);
+        h.files.upload(src, h.remote());
+        let message = match h.next() {
+            Event::TransferFailed { message, .. } => message,
+            e => panic!("expected failure, got {e:?}"),
+        };
+        assert!(
+            message.contains("putting the old file back failed"),
+            "{message}"
+        );
+        let left = h.leftovers();
+        assert_eq!(
+            left.len(),
+            2,
+            "the set-aside old file and the upload: {left:?}"
+        );
+        for name in left {
+            assert!(message.contains(&name), "{message} names {name}");
+            let data = h.remote_file(&name);
+            assert!(data == b"original" || data == b"replacement");
+        }
+    }
+
+    // ---- Folder transfers (FTP_COMMANDER_R1 M1, M9) ----
+
+    impl Harness {
+        fn folder_done(&self) -> (u64, String, FolderSummary) {
+            match self.next() {
+                Event::FolderDone {
+                    id, at, summary, ..
+                } => (id, at, summary),
+                other => panic!("expected FolderDone, got {other:?}"),
+            }
+        }
+
+        /// The next event that isn't folder progress.
+        fn next_quiet(&self) -> Event {
+            loop {
+                match self.next() {
+                    Event::FolderProgress { .. } => continue,
+                    e => return e,
+                }
+            }
+        }
+    }
+
+    /// Every MyXterm temporary or set-aside file anywhere below `dir`.
+    fn temp_files_under(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if is_temp_name(&name) {
+                    out.push(e.path().display().to_string());
+                }
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(e.path());
+                }
+            }
+        }
+        out
+    }
+
+    /// A small tree: two files, an empty folder, a nested folder, a link to a folder and a link to a file.
+    #[cfg(unix)]
+    fn make_tree(root: &Path) -> Vec<u8> {
+        let big: Vec<u8> = (0..(CHUNK as u32 + 4099))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        std::fs::create_dir_all(root.join("empty")).expect("mkdir");
+        std::fs::create_dir_all(root.join("sub/deeper")).expect("mkdir");
+        std::fs::write(root.join("a.txt"), b"alpha").expect("write");
+        std::fs::write(root.join("sub/b.bin"), &big).expect("write");
+        std::fs::write(root.join("sub/deeper/c.txt"), b"").expect("write");
+        std::os::unix::fs::symlink("/", root.join("dirlink")).expect("symlink");
+        std::os::unix::fs::symlink("a.txt", root.join("filelink")).expect("symlink");
+        big
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_copy_both_ways_with_empty_folders_and_links_never_followed() {
+        let Some(h) = Harness::start("tree") else {
+            return;
+        };
+        let src = h.dir.join("src");
+        let big = make_tree(&src);
+        let up = h.files.upload_batch(vec![src.clone()], h.remote())[0];
+        let (id, at, s) = h.folder_done();
+        assert_eq!(id, up);
+        assert_eq!(at, format!("{}/src", h.remote()));
+        assert_eq!((s.files, s.folders), (3, 4), "{s:?}");
+        assert_eq!(
+            s.links_skipped, 2,
+            "links are counted, never followed: {s:?}"
+        );
+        assert_eq!(s.failed, 0, "{s:?}");
+        assert_eq!(s.bytes, 5 + big.len() as u64);
+        let r = h.dir.join("remote/src");
+        assert_eq!(std::fs::read(r.join("a.txt")).expect("read"), b"alpha");
+        assert_eq!(std::fs::read(r.join("sub/b.bin")).expect("read"), big);
+        assert!(r.join("sub/deeper/c.txt").is_file());
+        assert!(r.join("empty").is_dir(), "empty folders are created");
+        assert!(std::fs::symlink_metadata(r.join("dirlink")).is_err());
+        assert!(std::fs::symlink_metadata(r.join("filelink")).is_err());
+        assert!(!s.complete(), "links left out are reported");
+        assert!(
+            s.describe().contains("2 links not followed"),
+            "{}",
+            s.describe()
+        );
+
+        // A link loop on the server is not followed either; the tree comes back byte for byte.
+        std::os::unix::fs::symlink(".", r.join("sub/loop")).expect("symlink");
+        h.files
+            .download_batch(vec![format!("{}/src", h.remote())], h.local());
+        let (_, at, s) = h.folder_done();
+        assert_eq!(PathBuf::from(&at), h.local().join("src"));
+        assert_eq!((s.files, s.folders, s.links_skipped), (3, 4, 1), "{s:?}");
+        let l = h.local().join("src");
+        assert_eq!(std::fs::read(l.join("sub/b.bin")).expect("read"), big);
+        assert_eq!(
+            sha256_hex(&std::fs::read(l.join("a.txt")).expect("read")),
+            sha256_hex(b"alpha")
+        );
+        assert!(l.join("empty").is_dir());
+        assert!(std::fs::symlink_metadata(l.join("sub/loop")).is_err());
+        assert!(
+            temp_files_under(&h.dir).is_empty(),
+            "{:?}",
+            temp_files_under(&h.dir)
+        );
+
+        // A link to a folder at the top is refused (links are never followed), and a file in the way of a folder too.
+        h.files.upload_batch(vec![src.join("dirlink")], h.remote());
+        match h.next_quiet() {
+            Event::TransferFailed { message, .. } => assert!(message.contains("link"), "{message}"),
+            e => panic!("expected the folder link to be refused, got {e:?}"),
+        }
+        std::fs::write(h.dir.join("remote/blocked"), b"x").expect("write");
+        let blocked = h.dir.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("mkdir");
+        h.files.upload(blocked, h.remote());
+        assert!(matches!(h.next_quiet(), Event::TransferFailed { .. }));
+        assert_eq!(
+            std::fs::read(h.dir.join("remote/blocked")).expect("read"),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn folder_conflicts_are_asked_per_file_and_apply_to_all_covers_the_folder() {
+        let Some(h) = Harness::start("tree-conflict") else {
+            return;
+        };
+        let src = h.dir.join("docs");
+        std::fs::create_dir_all(src.join("inner")).expect("mkdir");
+        for (p, d) in [("one.txt", "1"), ("two.txt", "2"), ("inner/three.txt", "3")] {
+            std::fs::write(src.join(p), d).expect("write");
+        }
+        let first = h.files.upload(src.clone(), h.remote());
+        assert_eq!(h.folder_done().0, first);
+        for (p, d) in [
+            ("one.txt", "1!"),
+            ("two.txt", "2!"),
+            ("inner/three.txt", "3!"),
+        ] {
+            std::fs::write(src.join(p), d).expect("write");
+        }
+        // Again: the folder is merged into, and every existing file is a question of its own.
+        let tree = h.files.upload(src, h.remote());
+        let (child, folder) = match h.next_quiet() {
+            Event::Conflict { id, folder, .. } => (id, folder),
+            e => panic!("expected a conflict, got {e:?}"),
+        };
+        assert_eq!(folder, Some(tree), "the question names its folder transfer");
+        assert_ne!(child, tree);
+        h.files.resolve(child, ConflictChoice::Overwrite, true);
+        let mut conflicts = 0;
+        let s = loop {
+            match h.next_quiet() {
+                Event::Conflict { id, .. } => {
+                    // Asked before the answer reached the loop: answering it covers the rest too.
+                    conflicts += 1;
+                    h.files.resolve(id, ConflictChoice::Overwrite, true);
+                }
+                Event::FolderDone { id, summary, .. } => {
+                    assert_eq!(id, tree);
+                    break summary;
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        };
+        assert!(conflicts <= 2);
+        assert_eq!((s.files, s.skipped, s.failed), (3, 0, 0), "{s:?}");
+        assert!(s.complete());
+        let r = h.dir.join("remote/docs");
+        assert_eq!(
+            std::fs::read(r.join("inner/three.txt")).expect("read"),
+            b"3!"
+        );
+        assert_eq!(std::fs::read(r.join("one.txt")).expect("read"), b"1!");
+    }
+
+    /// Files dock (FABLE_FILES_MULTI M3): a downloaded folder never merges into a local folder of its name; it is
+    /// copied beside it, and a file or a link in the way is never written through either.
+    #[cfg(unix)]
+    #[test]
+    fn keep_both_never_merges_a_downloaded_folder_into_an_existing_one() {
+        let Some(h) = Harness::start("tree-keep-both") else {
+            return;
+        };
+        let r = h.dir.join("remote/logs");
+        std::fs::create_dir_all(r.join("inner")).expect("mkdir");
+        std::fs::write(r.join("new.txt"), b"server").expect("write");
+        std::fs::write(r.join("inner/x"), b"x").expect("write");
+        // What the user already has locally: a folder of that name with a file the server's tree doesn't have.
+        let mine = h.local().join("logs");
+        std::fs::create_dir_all(&mine).expect("mkdir");
+        std::fs::write(mine.join("mine.txt"), b"mine").expect("write");
+        // A link named like the next free name must not be written through.
+        let outside = h.dir.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::os::unix::fs::symlink(&outside, h.local().join("logs (1)")).expect("symlink");
+
+        let remote = format!("{}/logs", h.remote());
+        h.files.download_batch_with(
+            vec![remote.clone()],
+            h.local(),
+            Mode::Copy,
+            ExistingFolder::KeepBoth,
+        );
+        let (_, at, s) = h.folder_done();
+        assert_eq!(PathBuf::from(&at), h.local().join("logs (2)"), "{s:?}");
+        assert_eq!((s.files, s.failed), (2, 0), "{s:?}");
+        let copy = h.local().join("logs (2)");
+        assert_eq!(
+            std::fs::read(copy.join("new.txt")).expect("read"),
+            b"server"
+        );
+        assert_eq!(std::fs::read(copy.join("inner/x")).expect("read"), b"x");
+        // The existing folder is exactly as it was; nothing went through the link.
+        let names: Vec<String> = std::fs::read_dir(&mine)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["mine.txt".to_string()]);
+        assert_eq!(std::fs::read_dir(&outside).expect("read_dir").count(), 0);
+
+        // The default (the Commander) still merges, asking only about files that exist.
+        h.files.download_batch(vec![remote], h.local());
+        let (_, at, s) = h.folder_done();
+        assert_eq!(PathBuf::from(&at), mine);
+        assert_eq!(s.failed, 0, "{s:?}");
+        assert!(mine.join("new.txt").is_file() && mine.join("mine.txt").is_file());
+    }
+
+    /// FABLE_FILES_MULTI M1: a delete is bound to the kinds the confirmation showed. A name shown as a file that is a
+    /// folder by now (or the other way round) stops the whole delete before anything is removed.
+    #[test]
+    fn delete_refuses_items_whose_kind_changed_and_reports_partial_progress() {
+        let Some(h) = Harness::start("op-kinds") else {
+            return;
+        };
+        let r = h.dir.join("remote");
+        std::fs::write(r.join("a.txt"), b"a").expect("write");
+        std::fs::create_dir_all(r.join("was-a-file/deep")).expect("mkdir");
+        std::fs::write(r.join("was-a-file/deep/keep"), b"keep").expect("write");
+        std::fs::write(r.join("b.txt"), b"b").expect("write");
+        h.files.operate(
+            h.remote(),
+            Op::Delete {
+                items: vec![
+                    DeleteItem::new("a.txt", false),
+                    // The user saw a file here; it is a folder now.
+                    DeleteItem::new("was-a-file", false),
+                    DeleteItem::new("b.txt", false),
+                ],
+                recursive: true,
+            },
+            1,
+        );
+        match h.next() {
+            Event::OperationFailed { message } => {
+                assert!(message.contains("changed since"), "{message}");
+                assert!(message.contains("nothing was deleted"), "{message}");
+            }
+            e => panic!("expected a refusal, got {e:?}"),
+        }
+        h.next();
+        assert!(r.join("a.txt").is_file(), "nothing was deleted");
+        assert!(r.join("b.txt").is_file());
+        assert!(r.join("was-a-file/deep/keep").is_file());
+
+        // A name that is gone stops it too.
+        h.files.operate(
+            h.remote(),
+            Op::Delete {
+                items: vec![
+                    DeleteItem::new("a.txt", false),
+                    DeleteItem::new("gone.txt", false),
+                ],
+                recursive: false,
+            },
+            2,
+        );
+        assert!(matches!(h.next(), Event::OperationFailed { .. }));
+        h.next();
+        assert!(r.join("a.txt").is_file());
+
+        // Several items as shown: all go; the folder only because it was shown as one.
+        h.files.operate(
+            h.remote(),
+            Op::Delete {
+                items: vec![
+                    DeleteItem::new("a.txt", false),
+                    DeleteItem::new("was-a-file", true),
+                    DeleteItem::new("b.txt", false),
+                ],
+                recursive: true,
+            },
+            3,
+        );
+        assert!(matches!(h.next(), Event::Listing { generation: 3, .. }));
+        assert!(!r.join("a.txt").exists() && !r.join("b.txt").exists());
+        assert!(!r.join("was-a-file").exists());
+
+        // A failure half-way says how far it got.
+        std::fs::write(r.join("c.txt"), b"c").expect("write");
+        std::fs::create_dir_all(r.join("full/x")).expect("mkdir");
+        h.files.operate(
+            h.remote(),
+            Op::Delete {
+                items: vec![
+                    DeleteItem::new("c.txt", false),
+                    // Shown as a folder, but deleted without `recursive`: refused because it isn't empty.
+                    DeleteItem::new("full", true),
+                ],
+                recursive: false,
+            },
+            4,
+        );
+        match h.next() {
+            Event::OperationFailed { message } => {
+                assert!(message.starts_with("deleted 1 of 2"), "{message}");
+            }
+            e => panic!("expected a partial failure, got {e:?}"),
+        }
+    }
+
+    #[test]
+    fn cancelling_a_folder_stops_it_and_leaves_no_temp_files() {
+        let Some(h) = Harness::start("tree-cancel") else {
+            return;
+        };
+        let src = h.dir.join("bulk");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::fs::File::create(src.join("a-big.bin"))
+            .and_then(|f| f.set_len(512 << 20))
+            .expect("sparse file");
+        for i in 0..5 {
+            std::fs::write(src.join(format!("z{i}.txt")), b"later").expect("write");
+        }
+        let id = h.files.upload(src, h.remote());
+        // Wait until the big file is running, then cancel the folder.
+        loop {
+            match h.rx.recv_timeout(Duration::from_secs(20)).expect("event") {
+                Event::TransferProgress { id: p, .. } if p == id => break,
+                Event::FolderDone { .. } => panic!("finished before it could be cancelled"),
+                _ => {}
+            }
+        }
+        h.files.cancel(id);
+        let (_, _, s) = h.folder_done();
+        assert!(s.cancelled, "{s:?}");
+        assert_eq!(s.files, 0, "nothing after the cancel was copied: {s:?}");
+        assert!(!h.dir.join("remote/bulk/a-big.bin").exists());
+        assert!(!h.dir.join("remote/bulk/z4.txt").exists());
+        assert!(
+            temp_files_under(&h.dir).is_empty(),
+            "{:?}",
+            temp_files_under(&h.dir)
+        );
+    }
+
+    /// Folders are walked lazily, so a tree bigger than the transfer queue's cap is copied in full.
+    #[test]
+    fn a_folder_bigger_than_the_queue_cap_is_copied_in_full() {
+        let Some(h) = Harness::start("tree-big") else {
+            return;
+        };
+        h.files.set_checksum(false); // 1,200 helper processes would only slow the test down
+        let src = h.dir.join("many");
+        let n = MAX_QUEUED_TRANSFERS + 200;
+        for i in 0..n {
+            let d = src.join(format!("d{}", i % 10));
+            std::fs::create_dir_all(&d).expect("mkdir");
+            std::fs::write(d.join(format!("f{i}")), i.to_string()).expect("write");
+        }
+        h.files.upload(src, h.remote());
+        let (_, _, s) = h.folder_done();
+        assert_eq!((s.files, s.folders, s.failed), (n as u64, 11, 0), "{s:?}");
+        assert_eq!(
+            std::fs::read_to_string(h.dir.join("remote/many/d7/f1197")).expect("read"),
+            "1197"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_removes_each_source_only_after_its_verified_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(h) = Harness::start("tree-move") else {
+            return;
+        };
+        // One file is already on the server (skipped by policy) and one can't be read: both stay where they are.
+        let src = h.dir.join("outbox");
+        std::fs::create_dir_all(src.join("nested")).expect("mkdir");
+        for name in ["1.txt", "2.txt", "3.txt", "4.txt", "nested/5.txt"] {
+            std::fs::write(src.join(name), name).expect("write");
+        }
+        std::fs::create_dir_all(h.dir.join("remote/outbox")).expect("mkdir");
+        std::fs::write(h.dir.join("remote/outbox/2.txt"), b"server's").expect("write");
+        std::fs::set_permissions(src.join("3.txt"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+        let unreadable = std::fs::read(src.join("3.txt")).is_err(); // false when the tests run as root
+        h.files.set_conflict_policy(ConflictPolicy::Skip);
+        h.files
+            .upload_batch_as(vec![src.clone()], h.remote(), Mode::Move);
+        let (_, _, s) = h.folder_done();
+        let _ = std::fs::set_permissions(src.join("3.txt"), std::fs::Permissions::from_mode(0o644));
+        assert_eq!(s.skipped, 1, "{s:?}");
+        assert!(
+            src.join("2.txt").exists(),
+            "a skipped file keeps its source"
+        );
+        assert!(!src.join("1.txt").exists() && !src.join("4.txt").exists());
+        assert!(!src.join("nested").exists(), "an emptied folder is removed");
+        assert!(src.exists(), "a folder that still holds files stays");
+        if unreadable {
+            assert_eq!(s.failed, 1, "{s:?}");
+            assert!(src.join("3.txt").exists(), "a failed file keeps its source");
+        }
+        let (removed, left) = s.moved.expect("a move reports what moved");
+        assert!(left >= 2 && removed >= 4, "{s:?}");
+        assert!(s.describe().contains("left in place"), "{}", s.describe());
+        assert_eq!(
+            std::fs::read(h.dir.join("remote/outbox/2.txt")).expect("read"),
+            b"server's"
+        );
+        assert_eq!(
+            std::fs::read(h.dir.join("remote/outbox/nested/5.txt")).expect("read"),
+            b"nested/5.txt"
+        );
+
+        // A single file moved down: the server's copy goes only after the local one is verified in place.
+        std::fs::write(h.dir.join("remote/single.txt"), b"one").expect("write");
+        h.files.download_batch_as(
+            vec![format!("{}/single.txt", h.remote())],
+            h.local(),
+            Mode::Move,
+        );
+        match h.next_quiet() {
+            Event::TransferDone { source, .. } => assert_eq!(source, SourceAfter::Removed),
+            e => panic!("expected the move to finish, got {e:?}"),
+        }
+        assert!(!h.dir.join("remote/single.txt").exists());
+        assert_eq!(
+            std::fs::read(h.local().join("single.txt")).expect("read"),
+            b"one"
+        );
+        assert!(temp_files_under(&h.dir).is_empty());
+    }
+
+    #[test]
+    fn folder_summaries_read_like_the_strip() {
+        let s = FolderSummary {
+            files: 12,
+            folders: 3,
+            links_skipped: 2,
+            ..FolderSummary::default()
+        };
+        assert_eq!(s.describe(), "12 files, 3 folders · 2 links not followed");
+        assert!(!s.complete());
+        let m = FolderSummary {
+            files: 44,
+            folders: 1,
+            moved: Some((41, 3)),
+            failed: 3,
+            ..FolderSummary::default()
+        };
+        assert!(
+            m.describe().starts_with("moved 41 of 44, 3 left in place"),
+            "{}",
+            m.describe()
+        );
+        let one = FolderSummary {
+            files: 1,
+            folders: 1,
+            ..FolderSummary::default()
+        };
+        assert_eq!(one.describe(), "1 file, 1 folder");
+        assert!(one.complete());
+    }
+
+    // ---- The Channels transport (built-in engine, SSH-013): the same engine over caller-provided channels. ----
+
+    /// A fake connection: SFTP channels are local `sftp-server` children, exec runs `/bin/sh` locally. `ready` gates
+    /// sign-in, `sftp` = whether the "server" offers the subsystem.
+    struct FakeChannels {
+        server: PathBuf,
+        sftp: bool,
+        ready: tokio::sync::watch::Sender<bool>,
+        /// Pids of the SFTP children, so a test can make the channel fail.
+        pids: Mutex<Vec<u32>>,
+        execs: AtomicU64,
+        /// After an `scp -t` channel, refuse every further `scp -f` (an SCP read-back that fails).
+        fail_after_sink: AtomicBool,
+        sink_opened: AtomicBool,
+        /// What `server_software` answers.
+        software: Option<String>,
+        /// Refuse every command (an SFTP-only account: no checksum helper).
+        no_exec: AtomicBool,
+        /// Issue #348: the "server" accepts the subsystem but answers with its CLI; the test holds the device's end.
+        cli: Mutex<Option<tokio::io::DuplexStream>>,
+        cli_mode: AtomicBool,
+        /// From now on the SFTP channel's writes fail and its reads never complete (a channel whose write half breaks
+        /// before any end of stream is read).
+        writes_die: Arc<AtomicBool>,
+    }
+
+    /// The SFTP stream of [`FakeChannels`], whose writes can be made to fail while reads hang (no end of stream).
+    struct WritesDie {
+        inner: ChildIo,
+        dead: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncRead for WritesDie {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.dead.load(Ordering::Relaxed) {
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for WritesDie {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.dead.load(Ordering::Relaxed) {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl FakeChannels {
+        fn new(server: PathBuf, sftp: bool, ready: bool) -> Arc<FakeChannels> {
+            Arc::new(FakeChannels {
+                server,
+                sftp,
+                ready: tokio::sync::watch::channel(ready).0,
+                pids: Mutex::default(),
+                execs: AtomicU64::new(0),
+                fail_after_sink: AtomicBool::new(false),
+                sink_opened: AtomicBool::new(false),
+                software: None,
+                no_exec: AtomicBool::new(false),
+                cli: Mutex::new(None),
+                cli_mode: AtomicBool::new(false),
+                writes_die: Arc::default(),
+            })
+        }
+    }
+
+    impl Channels for FakeChannels {
+        fn is_ready(&self) -> bool {
+            *self.ready.borrow()
+        }
+        fn ready(&self) -> BoxFuture<'_, Result<(), String>> {
+            let mut rx = self.ready.subscribe();
+            Box::pin(async move {
+                rx.wait_for(|r| *r)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| "the tab was closed".to_string())
+            })
+        }
+        fn open_sftp(&self) -> BoxFuture<'_, Result<Box<dyn SftpIo>, OpenError>> {
+            Box::pin(async move {
+                if self.cli_mode.load(Ordering::Relaxed) {
+                    let (ours, device) = tokio::io::duplex(4096);
+                    *self.cli.lock().unwrap() = Some(device);
+                    return Ok(Box::new(ours) as Box<dyn SftpIo>);
+                }
+                if !self.sftp {
+                    return Err(OpenError::NoSftp("the server has no SFTP subsystem".into()));
+                }
+                let child = tokio::process::Command::new(&self.server)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| OpenError::Failed(e.to_string()))?;
+                if let Some(pid) = child.id() {
+                    self.pids.lock().unwrap().push(pid);
+                }
+                let io: Box<dyn SftpIo> = Box::new(WritesDie {
+                    inner: ChildIo::from_child(child).map_err(OpenError::Failed)?,
+                    dead: self.writes_die.clone(),
+                });
+                Ok(io)
+            })
+        }
+        fn server_software(&self) -> Option<String> {
+            self.software.clone()
+        }
+        fn open_exec(&self, command: String) -> BoxFuture<'_, Result<Box<dyn SftpIo>, String>> {
+            self.execs.fetch_add(1, Ordering::Relaxed);
+            if command.starts_with("scp -t") {
+                self.sink_opened.store(true, Ordering::Relaxed);
+            } else if self.fail_after_sink.load(Ordering::Relaxed)
+                && self.sink_opened.load(Ordering::Relaxed)
+            {
+                return Box::pin(std::future::ready(Err("refused by the test".to_string())));
+            }
+            Box::pin(async move {
+                let mut c = tokio::process::Command::new("/bin/sh");
+                c.arg("-c").arg(command);
+                Ok(Box::new(ChildIo::spawn(c)?) as Box<dyn SftpIo>)
+            })
+        }
+        fn exec(
+            &self,
+            argv: Vec<String>,
+            stdin: Vec<u8>,
+            max_stdout: usize,
+        ) -> BoxFuture<'_, Result<CommandOutput, String>> {
+            self.execs.fetch_add(1, Ordering::Relaxed);
+            if self.no_exec.load(Ordering::Relaxed) {
+                return Box::pin(std::future::ready(Err("refused by the test".to_string())));
+            }
+            Box::pin(async move {
+                let (prog, args) = match argv[0].as_str() {
+                    "sh" => ("/bin/sh", &argv[1..]),
+                    _ => ("/bin/sh", &argv[..0]),
+                };
+                let mut c = tokio::process::Command::new(prog);
+                if args.is_empty() {
+                    c.arg("-c").arg(&argv[0]);
+                } else {
+                    c.args(args);
+                }
+                let mut child = c
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                if let Some(mut i) = child.stdin.take() {
+                    let _ = i.write_all(&stdin).await;
+                }
+                let mut out = Vec::new();
+                let _ = child
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .take(max_stdout as u64)
+                    .read_to_end(&mut out)
+                    .await;
+                let status = child.wait().await.ok().and_then(|s| s.code());
+                Ok(CommandOutput {
+                    stdout: out,
+                    exit_status: status.and_then(|c| u32::try_from(c).ok()),
+                })
+            })
+        }
+        fn closed(&self) -> BoxFuture<'static, String> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn channels_harness(tag: &str, ch: Arc<FakeChannels>) -> Harness {
+        Harness::over(tag, Transport::Channels(ch), Options::default())
+    }
+
+    #[test]
+    fn channels_transport_lists_and_transfers_with_checksums() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let ch = FakeChannels::new(server, true, true);
+        let h = channels_harness("ch-xfer", ch.clone());
+        assert!(matches!(h.next(), Event::Ready { .. }));
+        h.files.list(h.remote(), 1);
+        match h.next() {
+            Event::Listing {
+                generation: 1,
+                entries,
+                ..
+            } => assert!(entries.is_empty()),
+            other => panic!("expected the empty listing, got {other:?}"),
+        }
+        let data = b"over the engine's own connection".to_vec();
+        let src = h.dir.join("note.txt");
+        std::fs::write(&src, &data).expect("write");
+        h.files.upload(src, h.remote());
+        let (at, verified, _) = h.done();
+        assert_eq!(std::fs::read(&at).expect("uploaded"), data);
+        assert_eq!(
+            verified,
+            Verified::Sha256(sha256_hex(&data)),
+            "verified by the remote helper"
+        );
+        h.files
+            .download(format!("{}/note.txt", h.remote()), h.local());
+        let (at, verified, _) = h.done();
+        assert_eq!(std::fs::read(&at).expect("downloaded"), data);
+        assert_eq!(verified, Verified::Sha256(sha256_hex(&data)));
+        assert!(h.leftovers().is_empty(), "{:?}", h.leftovers());
+        assert!(
+            ch.execs.load(Ordering::Relaxed) >= 2,
+            "checksums ran as exec channels"
+        );
+    }
+
+    /// Issue #348: a switch that accepts the `sftp` subsystem request and answers with its CLI. Files says there is no
+    /// SFTP and never closes that channel while the tab lives (on such devices closing it can end the whole
+    /// connection, terminal included); it closes when Files stops with the tab.
+    #[test]
+    fn a_cli_answering_the_sftp_request_keeps_its_channel_open() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ch = FakeChannels::new(PathBuf::from("/nonexistent"), true, true);
+        ch.cli_mode.store(true, Ordering::Relaxed);
+        let h = channels_harness("ch-cli", ch.clone());
+        // The device: reads the SFTP INIT, then prints its prompt.
+        let mut device = loop {
+            if let Some(d) = ch.cli.lock().unwrap().take() {
+                break d;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        rt.block_on(async {
+            let mut init = [0u8; 9];
+            device.read_exact(&mut init).await.expect("SFTP INIT");
+            assert_eq!(init[4], 1, "SSH_FXP_INIT");
+            device.write_all(b"\r\nswitch-01>").await.expect("prompt");
+        });
+        match h.next() {
+            Event::NoSftp { reason } => assert!(reason.contains("doesn't offer SFTP"), "{reason}"),
+            other => panic!("expected NoSftp, got {other:?}"),
+        }
+        assert!(matches!(h.next(), Event::ScpMode { .. }));
+        let mut buf = [0u8; 64];
+        let still_open = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(300), device.read(&mut buf)).await
+        });
+        assert!(
+            still_open.is_err(),
+            "the channel stays open: {still_open:?}"
+        );
+        drop(h);
+        let closed = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), device.read(&mut buf)).await
+        });
+        assert!(matches!(closed, Ok(Ok(0))), "closed with Files: {closed:?}");
+    }
+
+    #[test]
+    fn channels_without_sftp_say_so_quietly() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let h = channels_harness("ch-none", FakeChannels::new(server, false, true));
+        match h.next() {
+            Event::NoSftp { reason } => assert!(reason.contains("no SFTP"), "{reason}"),
+            other => panic!("expected NoSftp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scp_upload_whose_read_back_fails_is_written_not_verified() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        if !local_scp() {
+            return;
+        }
+        let ch = FakeChannels::new(server, false, true);
+        ch.fail_after_sink.store(true, Ordering::Relaxed);
+        let h = channels_harness("ch-scp-unverified", ch);
+        assert!(matches!(h.next(), Event::NoSftp { .. }));
+        assert!(matches!(h.next(), Event::ScpMode { .. }));
+        let src = h.dir.join("cfg.txt");
+        std::fs::write(&src, b"hostname r1").expect("write");
+        h.files.upload(src, h.remote());
+        let (_, verified, commit) = h.done();
+        assert_eq!(commit, Commit::Direct);
+        match verified {
+            Verified::NotVerified { reason } => assert!(reason.contains("read-back"), "{reason}"),
+            other => panic!("a failed read-back must not read as verified: {other:?}"),
+        }
+        assert_eq!(
+            Verified::NotVerified {
+                reason: String::new()
+            }
+            .label(),
+            "written, not verified"
+        );
+    }
+
+    #[test]
+    fn scp_to_windows_openssh_sends_only_plain_paths() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        if !local_scp() {
+            return;
+        }
+        let mut fake = Arc::try_unwrap(FakeChannels::new(server, false, true))
+            .ok()
+            .expect("unique");
+        fake.software = Some("SSH-2.0-OpenSSH_for_Windows_9.5".into());
+        let ch = Arc::new(fake);
+        let h = channels_harness("ch-scp-win", ch.clone());
+        assert!(matches!(h.next(), Event::NoSftp { .. }));
+        assert!(matches!(h.next(), Event::ScpMode { .. }));
+        let src = h.dir.join("a&b.txt");
+        std::fs::write(&src, b"x").expect("write");
+        h.files.upload(src, h.remote());
+        match h.next() {
+            Event::TransferFailed { message, .. } => {
+                assert!(message.contains("Windows OpenSSH"), "{message}")
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(ch.execs.load(Ordering::Relaxed), 0, "nothing was sent");
+        // A plain name still works.
+        let src = h.dir.join("plain.txt");
+        std::fs::write(&src, b"ok").expect("write");
+        h.files.upload(src, h.remote());
+        let (at, _, _) = h.done();
+        assert_eq!(std::fs::read(at).expect("uploaded"), b"ok");
+    }
+
+    #[test]
+    fn channels_without_sftp_fall_back_to_scp_on_exec_channels() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        if !local_scp() {
+            return;
+        }
+        let ch = FakeChannels::new(server, false, true);
+        let h = channels_harness("ch-scp", ch.clone());
+        assert!(matches!(h.next(), Event::NoSftp { .. }));
+        assert!(matches!(h.next(), Event::ScpMode { .. }));
+        let data = random_bytes(300_001);
+        let src = h.dir.join("over exec.bin");
+        std::fs::write(&src, &data).expect("write");
+        h.files.upload(src, h.remote());
+        let (at, verified, _) = h.done();
+        assert_eq!(std::fs::read(&at).expect("uploaded"), data);
+        assert!(matches!(
+            verified,
+            Verified::ByName {
+                sha256: Some(_),
+                ..
+            }
+        ));
+        h.files.download(at, h.local());
+        let (got, verified, _) = h.done();
+        assert_eq!(std::fs::read(&got).expect("downloaded"), data);
+        assert_eq!(verified, Verified::Sha256(sha256_hex(&data)));
+        assert!(
+            ch.pids.lock().unwrap().is_empty(),
+            "no SFTP channel was ever opened"
+        );
+        // Probe, write, read-back; then probe, probe, read, re-check, read-back.
+        assert!(ch.execs.load(Ordering::Relaxed) >= 6);
+    }
+
+    #[test]
+    fn channels_wait_for_the_shell_then_connect() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let ch = FakeChannels::new(server, true, false);
+        let h = channels_harness("ch-wait", ch.clone());
+        assert!(matches!(h.next(), Event::Waiting));
+        assert!(
+            ch.pids.lock().unwrap().is_empty(),
+            "no SFTP channel before the shell is up"
+        );
+        ch.ready.send_replace(true);
+        assert!(matches!(h.next(), Event::Ready { .. }));
+    }
+
+    #[test]
+    fn a_closed_sftp_channel_is_reported_and_reconnects() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let ch = FakeChannels::new(server, true, true);
+        let h = channels_harness("ch-close", ch.clone());
+        assert!(matches!(h.next(), Event::Ready { .. }));
+        let pid = ch.pids.lock().unwrap()[0];
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+        match h.next() {
+            Event::Unavailable { reason } => {
+                assert!(reason.contains("SFTP channel closed"), "{reason}")
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        // The connection is still there: a new engine on it opens a fresh channel.
+        let again = channels_harness("ch-close2", ch.clone());
+        assert!(matches!(again.next(), Event::Ready { .. }));
+        assert_eq!(ch.pids.lock().unwrap().len(), 2);
+    }
+
+    /// BUG-170: the SFTP client stops both halves of the stream when a write fails, so the read half may never see the
+    /// end of the stream. The engine still has to report the channel as gone (it reported nothing and the Files view
+    /// stayed "connected" with every request failing; the transfer scale test waited for that report forever).
+    #[test]
+    fn an_sftp_channel_whose_write_half_breaks_first_is_reported() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let ch = FakeChannels::new(server, true, true);
+        let h = channels_harness("ch-wdie", ch.clone());
+        assert!(matches!(h.next(), Event::Ready { .. }));
+        ch.writes_die.store(true, Ordering::Relaxed);
+        h.files.list(h.remote(), 1);
+        loop {
+            match h.next() {
+                Event::Unavailable { reason } => {
+                    assert!(reason.contains("SFTP channel closed"), "{reason}");
+                    break;
+                }
+                // The listing itself fails ("sender dropped"): the request found the session stopped.
+                Event::Error { .. } | Event::Listing { .. } | Event::OperationFailed { .. } => {}
+                other => panic!("expected Unavailable, got {other:?}"),
+            }
+        }
+    }
+
+    // ---- SCP mode (SFTP-002): a server without SFTP, the machine's own `scp` behind a real `/bin/sh` ----
+
+    /// `scp` as the remote end of the protocol (`scp -t` / `scp -f`), like every OpenSSH server.
+    fn local_scp() -> bool {
+        std::path::Path::new("/usr/bin/scp").exists() || std::path::Path::new("/bin/scp").exists()
+    }
+
+    /// An engine whose SFTP subsystem fails (`false` exits at once), so it falls back to SCP mode.
+    fn scp_harness(tag: &str) -> Option<Harness> {
+        if !local_scp() {
+            eprintln!("no scp on this machine; SCP engine test skipped");
+            return None;
+        }
+        let h = Harness::over(
+            tag,
+            Transport::Local(PathBuf::from("/usr/bin/false")),
+            Options::default(),
+        );
+        match h.next() {
+            Event::NoSftp { .. } => {}
+            other => panic!("expected NoSftp, got {other:?}"),
+        }
+        match h.next() {
+            Event::ScpMode { reason } => assert!(reason.contains("SFTP"), "{reason}"),
+            other => panic!("expected ScpMode, got {other:?}"),
+        }
+        Some(h)
+    }
+
+    fn random_bytes(n: usize) -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        getrandom::fill(&mut v).expect("random");
+        v
+    }
+
+    #[test]
+    fn scp_mode_round_trips_random_binaries_with_identical_sha256() {
+        let Some(h) = scp_harness("scp-sizes") else {
+            return;
+        };
+        let sizes = [
+            0usize,
+            1,
+            scp::CHUNK - 1,
+            scp::CHUNK + 1,
+            CHUNK - 1,
+            CHUNK + 1,
+            5 * 1024 * 1024 + 7,
+        ];
+        for (i, &size) in sizes.iter().enumerate() {
+            let data = random_bytes(size);
+            let want = sha256_hex(&data);
+            let name = format!("blob-{i}-{size}.bin");
+            let src = h.dir.join(&name);
+            std::fs::write(&src, &data).expect("write");
+            h.files.upload(src, h.remote());
+            let (at, verified, commit) = h.done();
+            assert_eq!(at, format!("{}/{name}", h.remote()));
+            assert_eq!(commit, Commit::Direct, "SCP writes in place");
+            assert_eq!(
+                verified,
+                Verified::ByName {
+                    sha256: Some(want.clone()),
+                    checksum_unavailable: None
+                },
+                "{size} B: read back over SCP"
+            );
+            assert_eq!(
+                sha256_hex(&std::fs::read(&at).expect("uploaded")),
+                want,
+                "{size} B up"
+            );
+
+            h.files.download(at.clone(), h.local());
+            let (got, verified, commit) = h.done();
+            assert_eq!(commit, Commit::Local);
+            assert_eq!(verified, Verified::Sha256(want.clone()), "{size} B down");
+            assert_eq!(
+                sha256_hex(&std::fs::read(&got).expect("downloaded")),
+                want,
+                "{size} B down"
+            );
+        }
+        assert!(h.leftovers().is_empty(), "{:?}", h.leftovers());
+    }
+
+    #[test]
+    fn scp_mode_names_reach_the_device_literally() {
+        let Some(h) = scp_harness("scp-names") else {
+            return;
+        };
+        let names = [
+            "with space.bin",
+            "it's.bin",
+            "semi;colon.bin",
+            "$(touch PWNED).bin",
+            "`touch PWNED`.bin",
+            "dollar $HOME.bin",
+            "quote\"d.bin",
+            "glob*?.bin",
+            "ü-ñ-日本.bin",
+        ];
+        for name in names {
+            let data = format!("payload of {name}").into_bytes();
+            let src = h.dir.join(name);
+            std::fs::write(&src, &data).expect("write");
+            h.files.upload(src, h.remote());
+            let (at, _, _) = h.done();
+            assert_eq!(at, format!("{}/{name}", h.remote()));
+            assert_eq!(
+                std::fs::read(h.dir.join("remote").join(name)).expect(name),
+                data
+            );
+            h.files.download(at, h.local());
+            let (got, _, _) = h.done();
+            assert_eq!(PathBuf::from(&got), h.local().join(name));
+            assert_eq!(std::fs::read(&got).expect(name), data);
+        }
+        let mut remote: Vec<String> = std::fs::read_dir(h.dir.join("remote"))
+            .expect("ls")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remote.sort();
+        let mut want: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(remote, want, "exactly these names, nothing else created");
+        assert!(
+            !std::path::Path::new("PWNED").exists(),
+            "a name ran as a command"
+        );
+
+        // Names no quoting keeps literal everywhere are refused, never sent (and never asked about).
+        for bad in ["line\nbreak.bin", "back\\slash.bin", "bang!.bin"] {
+            let src = h.dir.join(bad);
+            std::fs::write(&src, b"x").expect("write");
+            h.files.upload(src, h.remote());
+            match h.next() {
+                Event::TransferFailed { message, .. } => {
+                    assert!(message.contains("safely"), "{bad:?}: {message}")
+                }
+                other => panic!("{bad:?}: expected TransferFailed, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(h.dir.join("remote")).expect("ls").count(),
+            names.len()
+        );
+    }
+
+    #[test]
+    fn scp_mode_asks_before_replacing_a_file_in_place() {
+        let Some(h) = scp_harness("scp-replace") else {
+            return;
+        };
+        let target = h.dir.join("remote/config.txt");
+        std::fs::write(&target, b"old config").expect("write");
+        let src = h.dir.join("config.txt");
+        std::fs::write(&src, b"new config, longer").expect("write");
+        let id = h.files.upload(src.clone(), h.remote());
+        match h.next() {
+            Event::NeedsDirectWrite {
+                id: nid,
+                target: t,
+                reason,
+                ..
+            } => {
+                assert_eq!(nid, id);
+                assert_eq!(t, target.display().to_string());
+                assert!(reason.contains("in place"), "{reason}");
+            }
+            other => panic!("expected NeedsDirectWrite, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old config",
+            "nothing written"
+        );
+
+        // The user chose the in-place write; the conflict policy (Ask) still applies to the existing file.
+        let id = h.files.upload_direct(src, h.remote());
+        match h.next() {
+            Event::Conflict {
+                id: cid, upload, ..
+            } => {
+                assert_eq!(cid, id);
+                assert!(upload);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        h.files.resolve(id, ConflictChoice::Overwrite, false);
+        let (_, verified, commit) = h.done();
+        assert_eq!(commit, Commit::Direct);
+        assert!(
+            matches!(
+                verified,
+                Verified::ByName {
+                    sha256: Some(_),
+                    ..
+                }
+            ),
+            "{verified:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new config, longer");
+    }
+
+    #[test]
+    fn scp_mode_has_no_listing_and_reports_missing_files() {
+        let Some(h) = scp_harness("scp-missing") else {
+            return;
+        };
+        h.files.list(h.remote(), 5);
+        match h.next() {
+            Event::Error {
+                generation: 5,
+                message,
+            } => {
+                assert!(message.contains("SCP can't list"), "{message}")
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        h.files
+            .download(format!("{}/nope.bin", h.remote()), h.local());
+        match h.next() {
+            Event::TransferFailed { message, .. } => {
+                assert!(message.contains("No such file"), "{message}")
+            }
+            other => panic!("expected TransferFailed, got {other:?}"),
+        }
+        // Uploading onto a name that is a folder on the device is refused, never offered as "replace": `scp -t` would
+        // write inside it (review R1 M2).
+        std::fs::create_dir_all(h.dir.join("remote/sub/sub")).expect("mkdir");
+        std::fs::write(h.dir.join("remote/sub/sub/keep"), b"keep").expect("write");
+        let src = h.dir.join("sub");
+        std::fs::write(&src, b"would land inside").expect("write");
+        h.files.upload(src, h.remote());
+        match h.next() {
+            Event::TransferFailed { message, .. } => {
+                assert!(message.contains("nothing was written"), "{message}")
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert!(h.dir.join("remote/sub/sub").is_dir());
+        // A folder is refused (SCP mode copies single files) and nothing is left locally.
+        h.files.download(format!("{}/sub", h.remote()), h.local());
+        assert!(matches!(h.next(), Event::TransferFailed { .. }));
+        assert_eq!(std::fs::read_dir(h.local()).expect("ls").count(), 0);
+    }
+
+    // ---- SFTP-006: edit in a local editor, safe save (SFTP_EDIT_R1) ----
+
+    impl Harness {
+        fn edit_down(&self, remote: &str, local: &Path) -> EditBaseline {
+            self.files.download_edit(remote, local.to_path_buf());
+            match self.next() {
+                Event::EditDownloaded {
+                    local: at,
+                    baseline,
+                    ..
+                } => {
+                    assert_eq!(
+                        at,
+                        local.display().to_string(),
+                        "exactly the path asked for"
+                    );
+                    baseline
+                }
+                other => panic!("expected EditDownloaded, got {other:?}"),
+            }
+        }
+
+        fn edit_up(&self) -> (EditBaseline, Verified) {
+            match self.next() {
+                Event::EditUploaded {
+                    baseline, verified, ..
+                } => (baseline, verified),
+                other => panic!("expected EditUploaded, got {other:?}"),
+            }
+        }
+
+        fn edit_question(&self) -> (u64, EditQuestionKind, String) {
+            match self.next() {
+                Event::EditQuestion { id, kind, path, .. } => (id, kind, path),
+                other => panic!("expected EditQuestion, got {other:?}"),
+            }
+        }
+
+        fn failed(&self) -> String {
+            match self.next() {
+                Event::TransferFailed { message, .. } => message,
+                other => panic!("expected TransferFailed, got {other:?}"),
+            }
+        }
+
+        /// A fresh local folder for one edited file (as the app's private per-file folder).
+        fn edit_dir(&self, tag: &str) -> PathBuf {
+            let d = self.dir.join("edit").join(tag);
+            std::fs::create_dir_all(&d).expect("mkdir");
+            d
+        }
+
+        /// Names in a local folder.
+        fn names_in(dir: &Path) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .expect("ls")
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+
+    #[cfg(unix)]
+    fn my_ids(dir: &Path) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        let probe = dir.join("ids-probe");
+        std::fs::write(&probe, b"").expect("write");
+        let m = std::fs::metadata(&probe).expect("stat");
+        let _ = std::fs::remove_file(&probe);
+        (m.uid(), m.gid())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_download_is_private_exact_and_names_the_real_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(h) = Harness::start("edit-down") else {
+            return;
+        };
+        let real = h.dir.join("remote/deploy.sh");
+        std::fs::write(&real, b"#!/bin/sh\necho hi\n").expect("write");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        set_mtime(&real, 1_600_000_000);
+        std::os::unix::fs::symlink("deploy.sh", h.dir.join("remote/current.sh")).expect("link");
+        // A link is resolved and reported as the real file (R1 B4/M7), never followed silently.
+        let local = h.edit_dir("a").join("current.sh");
+        let b = h.edit_down(&format!("{}/current.sh", h.remote()), &local);
+        assert_eq!(b.path, real.display().to_string(), "canonical path");
+        assert_eq!(b.size, 18);
+        assert_eq!(b.mtime, Some(1_600_000_000));
+        assert_eq!(b.sha256, sha256_hex(b"#!/bin/sh\necho hi\n"));
+        assert_eq!(b.permissions.map(|p| p & 0o777), Some(0o755));
+        let (uid, gid) = my_ids(&h.dir);
+        assert_eq!((b.uid, b.gid), (Some(uid), Some(gid)));
+        assert_eq!(
+            std::fs::read(&local).expect("read"),
+            b"#!/bin/sh\necho hi\n"
+        );
+        // 0600 whatever the remote mode: a remote script never lands executable (R1 B1, M9).
+        let mode = std::fs::metadata(&local)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        // Exclusive create: an existing local file is never overwritten, and it isn't removed either.
+        std::fs::write(&local, b"my edits").expect("write");
+        h.files
+            .download_edit(format!("{}/deploy.sh", h.remote()), local.clone());
+        let m = h.failed();
+        assert!(m.contains("couldn't create"), "{m}");
+        assert_eq!(std::fs::read(&local).expect("read"), b"my edits");
+    }
+
+    #[test]
+    fn edit_download_refuses_folders_special_files_and_files_over_8_mib() {
+        let Some(h) = Harness::start("edit-refuse") else {
+            return;
+        };
+        std::fs::create_dir_all(h.dir.join("remote/conf.d")).expect("mkdir");
+        let d = h.edit_dir("r");
+        h.files
+            .download_edit(format!("{}/conf.d", h.remote()), d.join("conf.d"));
+        let m = h.failed();
+        assert!(m.contains("is a folder"), "{m}");
+        // By the server's real size, before anything is written locally.
+        let big = h.dir.join("remote/big.log");
+        std::fs::File::create(&big)
+            .and_then(|f| f.set_len(MAX_EDIT_BYTES + 1))
+            .expect("sparse file");
+        h.files
+            .download_edit(format!("{}/big.log", h.remote()), d.join("big.log"));
+        let m = h.failed();
+        assert!(
+            m.contains("too large to edit") && m.contains("8 MiB"),
+            "{m}"
+        );
+        h.files
+            .download_edit(format!("{}/missing.txt", h.remote()), d.join("missing.txt"));
+        h.failed();
+        assert!(
+            Harness::names_in(&d).is_empty(),
+            "{:?}",
+            Harness::names_in(&d)
+        );
+    }
+
+    #[test]
+    fn edit_upload_lands_on_its_own_remote_path_and_reports_our_baseline() {
+        let Some(h) = Harness::start("edit-up") else {
+            return;
+        };
+        // REG-044: two files with one name in two folders.
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(h.dir.join("remote").join(sub)).expect("mkdir");
+            std::fs::write(
+                h.dir.join("remote").join(sub).join("nginx.conf"),
+                format!("server {sub}\n"),
+            )
+            .expect("write");
+        }
+        let la = h.edit_dir("1").join("nginx.conf");
+        let lb = h.edit_dir("2").join("nginx.conf");
+        let ba = h.edit_down(&format!("{}/a/nginx.conf", h.remote()), &la);
+        let bb = h.edit_down(&format!("{}/b/nginx.conf", h.remote()), &lb);
+        std::fs::write(&la, b"server a edited\n").expect("write");
+        std::fs::write(&lb, b"server b edited, longer\n").expect("write");
+        h.files.upload_edit(lb.clone(), bb.clone());
+        let (nb, verified) = h.edit_up();
+        h.files.upload_edit(la.clone(), ba.clone());
+        let (na, _) = h.edit_up();
+        assert_eq!(h.remote_file("a/nginx.conf"), b"server a edited\n");
+        assert_eq!(h.remote_file("b/nginx.conf"), b"server b edited, longer\n");
+        assert_eq!(
+            verified,
+            Verified::Sha256(sha256_hex(b"server b edited, longer\n"))
+        );
+        // R1 M3: the new baseline is our own upload (and matches the file as it now is).
+        for (n, local, old) in [(&na, &la, &ba), (&nb, &lb, &bb)] {
+            let data = std::fs::read(local).expect("read");
+            assert_eq!(n.path, old.path);
+            assert_eq!(n.sha256, sha256_hex(&data));
+            assert_eq!(n.size, data.len() as u64);
+            let m = std::fs::metadata(&n.path).expect("stat");
+            assert_eq!(n.mtime, mtime_secs(&m));
+            assert_eq!(
+                (n.uid, n.gid, n.permissions),
+                (old.uid, old.gid, old.permissions)
+            );
+        }
+        // The snapshot is gone and nothing else was left beside the copy or on the server.
+        assert_eq!(
+            Harness::names_in(la.parent().expect("dir")),
+            vec!["nginx.conf"]
+        );
+        assert!(h.leftovers().is_empty());
+        for sub in ["a", "b"] {
+            assert_eq!(
+                Harness::names_in(&h.dir.join("remote").join(sub)),
+                vec!["nginx.conf"]
+            );
+        }
+        // The next save checks against our own upload: it goes straight through.
+        std::fs::write(&la, b"server a, second save\n").expect("write");
+        h.files.upload_edit(la.clone(), na);
+        h.edit_up();
+        assert_eq!(h.remote_file("a/nginx.conf"), b"server a, second save\n");
+
+        // R1 B2: the remote name never comes from the local file name (Windows would store these as `_aux.conf`
+        // and `a_b.txt`).
+        for (remote, local) in [("aux.conf", "_aux.conf"), ("a:b.txt", "a_b.txt")] {
+            std::fs::write(h.dir.join("remote").join(remote), b"original\n").expect("write");
+            let l = h.edit_dir(remote).join(local);
+            let b = h.edit_down(&format!("{}/{remote}", h.remote()), &l);
+            std::fs::write(&l, b"edited\n").expect("write");
+            h.files.upload_edit(l, b);
+            let (nb, _) = h.edit_up();
+            assert_eq!(nb.path, format!("{}/{remote}", h.remote()));
+            assert_eq!(h.remote_file(remote), b"edited\n");
+            assert!(
+                !h.dir.join("remote").join(local).exists(),
+                "{local} must not be created on the server"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_upload_asks_when_the_server_copy_changed_whatever_the_policy() {
+        let Some(h) = Harness::start("edit-changed") else {
+            return;
+        };
+        // R1 M1: a policy (or an "apply to all") never answers an edit question.
+        for (i, policy) in [
+            ConflictPolicy::Ask,
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::NewerOnly,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.files.set_conflict_policy(policy);
+            let name = format!("app{i}.conf");
+            let remote = h.dir.join("remote").join(&name);
+            std::fs::write(&remote, b"key = 1\n").expect("write");
+            set_mtime(&remote, 1_600_000_000);
+            let local = h.edit_dir(&name).join(&name);
+            let b = h.edit_down(&remote.display().to_string(), &local);
+            std::fs::write(&local, b"key = mine\n").expect("write");
+
+            // REG-010: someone else saved meanwhile (another size).
+            std::fs::write(&remote, b"key = theirs, longer\n").expect("write");
+            h.files.upload_edit(local.clone(), b.clone());
+            let (id, kind, path) = h.edit_question();
+            assert_eq!(path, remote.display().to_string());
+            assert!(
+                matches!(kind, EditQuestionKind::Changed { size: 21, .. }),
+                "{policy:?}: {kind:?}"
+            );
+            h.files.answer_edit(id, EditAnswer::Keep);
+            assert_eq!(h.skipped(), id);
+            assert_eq!(
+                h.remote_file(&name),
+                b"key = theirs, longer\n",
+                "{policy:?}"
+            );
+            assert_eq!(std::fs::read(&local).expect("read"), b"key = mine\n");
+
+            // Same size, same second: only the SHA-256 tells (R1 M2).
+            std::fs::write(&remote, b"key = 2\n").expect("write");
+            set_mtime(&remote, 1_600_000_000);
+            h.files.upload_edit(local.clone(), b.clone());
+            let (id, kind, _) = h.edit_question();
+            match &kind {
+                EditQuestionKind::Changed {
+                    size: 8,
+                    mtime: Some(1_600_000_000),
+                    sha256: Some(sha),
+                } => assert_eq!(*sha, sha256_hex(b"key = 2\n")),
+                other => panic!("{policy:?}: expected Changed by hash, got {other:?}"),
+            }
+            // A "proceed" applies only to what the question showed: it changed again, so it asks again.
+            std::fs::write(&remote, b"key = 3\n").expect("write");
+            set_mtime(&remote, 1_600_000_000);
+            h.files.answer_edit(id, EditAnswer::Proceed);
+            let (id2, kind, _) = h.edit_question();
+            assert_eq!(id2, id);
+            assert!(matches!(
+                kind,
+                EditQuestionKind::Changed {
+                    sha256: Some(_),
+                    ..
+                }
+            ));
+            // A conflict answer (even "apply to all") is ignored for an edit question.
+            h.files.resolve(id, ConflictChoice::Overwrite, true);
+            h.files.answer_edit(id, EditAnswer::Proceed);
+            let (_, verified) = h.edit_up();
+            assert_eq!(verified, Verified::Sha256(sha256_hex(b"key = mine\n")));
+            assert_eq!(h.remote_file(&name), b"key = mine\n");
+        }
+        assert!(h.leftovers().is_empty(), "{:?}", h.leftovers());
+    }
+
+    #[test]
+    fn edit_upload_of_a_deleted_file_asks_and_never_recreates_it_silently() {
+        let Some(h) = Harness::start("edit-missing") else {
+            return;
+        };
+        let remote = h.dir.join("remote/rotated.log");
+        std::fs::write(&remote, b"old\n").expect("write");
+        let local = h.edit_dir("m").join("rotated.log");
+        let b = h.edit_down(&remote.display().to_string(), &local);
+        std::fs::write(&local, b"new\n").expect("write");
+        std::fs::remove_file(&remote).expect("rm");
+        h.files.upload_edit(local.clone(), b.clone());
+        let (id, kind, _) = h.edit_question();
+        assert_eq!(kind, EditQuestionKind::Missing);
+        h.files.answer_edit(id, EditAnswer::Keep);
+        assert_eq!(h.skipped(), id);
+        assert!(!remote.exists(), "not created again without asking (R1 B4)");
+        // Asked again, and this time created again.
+        h.files.upload_edit(local.clone(), b);
+        let (id, kind, _) = h.edit_question();
+        assert_eq!(kind, EditQuestionKind::Missing);
+        h.files.answer_edit(id, EditAnswer::Proceed);
+        let (nb, _) = h.edit_up();
+        assert_eq!(std::fs::read(&remote).expect("read"), b"new\n");
+        assert_eq!(nb.sha256, sha256_hex(b"new\n"));
+        assert!(h.leftovers().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_upload_never_writes_through_a_path_that_now_leads_elsewhere() {
+        let Some(h) = Harness::start("edit-retarget") else {
+            return;
+        };
+        // 1. The file itself was replaced by a link.
+        let remote = h.dir.join("remote/site.conf");
+        let other = h.dir.join("remote/other.conf");
+        std::fs::write(&remote, b"site\n").expect("write");
+        std::fs::write(&other, b"other\n").expect("write");
+        let local = h.edit_dir("l").join("site.conf");
+        let b = h.edit_down(&remote.display().to_string(), &local);
+        std::fs::write(&local, b"mine\n").expect("write");
+        std::fs::remove_file(&remote).expect("rm");
+        std::os::unix::fs::symlink("other.conf", &remote).expect("link");
+        h.files.upload_edit(local.clone(), b);
+        let (id, kind, path) = h.edit_question();
+        assert_eq!(path, remote.display().to_string());
+        assert_eq!(
+            kind,
+            EditQuestionKind::Retargeted {
+                now: other.display().to_string()
+            }
+        );
+        // "Proceed" can't follow it: the question stays until "keep".
+        h.files.answer_edit(id, EditAnswer::Proceed);
+        h.files.answer_edit(id, EditAnswer::Keep);
+        assert_eq!(h.skipped(), id);
+        assert_eq!(std::fs::read(&other).expect("read"), b"other\n");
+        assert!(
+            std::fs::symlink_metadata(&remote)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2. A folder on the way is a link now (a `releases/1` swapped for a link elsewhere).
+        std::fs::create_dir_all(h.dir.join("remote/releases/1")).expect("mkdir");
+        let app = h.dir.join("remote/releases/1/app.conf");
+        std::fs::write(&app, b"v1\n").expect("write");
+        let local = h.edit_dir("r").join("app.conf");
+        let b = h.edit_down(&app.display().to_string(), &local);
+        std::fs::write(&local, b"mine\n").expect("write");
+        std::fs::rename(
+            h.dir.join("remote/releases/1"),
+            h.dir.join("remote/releases/0"),
+        )
+        .expect("mv");
+        std::os::unix::fs::symlink("0", h.dir.join("remote/releases/1")).expect("link");
+        h.files.upload_edit(local.clone(), b);
+        let (id, kind, _) = h.edit_question();
+        assert_eq!(
+            kind,
+            EditQuestionKind::Retargeted {
+                now: h
+                    .dir
+                    .join("remote/releases/0/app.conf")
+                    .display()
+                    .to_string()
+            }
+        );
+        h.files.answer_edit(id, EditAnswer::Keep);
+        assert_eq!(h.skipped(), id);
+        assert_eq!(
+            std::fs::read(h.dir.join("remote/releases/0/app.conf")).expect("read"),
+            b"v1\n"
+        );
+
+        // 3. A folder is there now.
+        let remote = h.dir.join("remote/now-a-dir");
+        std::fs::write(&remote, b"x\n").expect("write");
+        let local = h.edit_dir("d").join("now-a-dir");
+        let b = h.edit_down(&remote.display().to_string(), &local);
+        std::fs::remove_file(&remote).expect("rm");
+        std::fs::create_dir(&remote).expect("mkdir");
+        h.files.upload_edit(local, b);
+        let (id, kind, _) = h.edit_question();
+        assert!(
+            matches!(kind, EditQuestionKind::Retargeted { .. }),
+            "{kind:?}"
+        );
+        // A cancel ends it too.
+        h.files.cancel(id);
+        assert!(matches!(h.next(), Event::TransferCancelled { .. }));
+        assert!(h.leftovers().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_upload_asks_before_the_owner_would_change() {
+        let Some(h) = Harness::start("edit-owner") else {
+            return;
+        };
+        let (uid, gid) = my_ids(&h.dir);
+        if uid == 0 {
+            eprintln!("running as root: the old owner can always be kept; owner test skipped");
+            return;
+        }
+        let remote = h.dir.join("remote/www.conf");
+        std::fs::write(&remote, b"listen 80\n").expect("write");
+        let local = h.edit_dir("o").join("www.conf");
+        let mut b = h.edit_down(&remote.display().to_string(), &local);
+        // As if another user owned it: the server won't let us give the new file to them.
+        b.uid = Some(uid + 1);
+        std::fs::write(&local, b"listen 8080\n").expect("write");
+        h.files.upload_edit(local.clone(), b.clone());
+        let (id, kind, _) = h.edit_question();
+        assert_eq!(
+            kind,
+            EditQuestionKind::OwnerChange {
+                from: (Some(uid + 1), Some(gid)),
+                to: (Some(uid), Some(gid)),
+            }
+        );
+        h.files.answer_edit(id, EditAnswer::Keep);
+        assert_eq!(h.skipped(), id);
+        assert_eq!(h.remote_file("www.conf"), b"listen 80\n");
+        assert!(h.leftovers().is_empty(), "the temporary file was removed");
+        h.files.upload_edit(local, b);
+        let (id, _, _) = h.edit_question();
+        h.files.answer_edit(id, EditAnswer::Proceed);
+        let (nb, _) = h.edit_up();
+        assert_eq!(nb.uid, Some(uid), "the new baseline is the real owner");
+        assert_eq!(h.remote_file("www.conf"), b"listen 8080\n");
+        assert!(h.leftovers().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_edit_upload_leaves_the_local_copy_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(h) = Harness::start("edit-fail") else {
+            return;
+        };
+        let sub = h.dir.join("remote/locked");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let remote = sub.join("hosts");
+        std::fs::write(&remote, b"127.0.0.1 localhost\n").expect("write");
+        let local = h.edit_dir("f").join("hosts");
+        let b = h.edit_down(&remote.display().to_string(), &local);
+        std::fs::write(&local, b"edited hosts\n").expect("write");
+        set_mtime(&local, 1_650_000_000);
+        // No temporary file can be created next to it (the file itself is writable): R1 M11.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        if std::fs::write(sub.join("probe"), b"").is_ok() {
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            eprintln!("running as root: folder permissions don't apply; test skipped");
+            return;
+        }
+        h.files.upload_edit(local.clone(), b);
+        let m = h.failed();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(m.contains("couldn't create"), "{m}");
+        assert_eq!(std::fs::read(&local).expect("read"), b"edited hosts\n");
+        let lm = std::fs::metadata(&local).expect("stat");
+        assert_eq!(mtime_secs(&lm), Some(1_650_000_000));
+        assert_eq!(
+            Harness::names_in(local.parent().expect("dir")),
+            vec!["hosts"]
+        );
+        assert_eq!(
+            std::fs::read(&remote).expect("read"),
+            b"127.0.0.1 localhost\n"
+        );
+    }
+
+    #[test]
+    fn edit_compare_reads_the_file_when_the_server_has_no_checksum_command() {
+        let Some(server) = sftp_server() else {
+            return;
+        };
+        let ch = FakeChannels::new(server, true, true);
+        ch.no_exec.store(true, Ordering::Relaxed);
+        let h = channels_harness("edit-noexec", ch);
+        assert!(matches!(h.next(), Event::Ready { .. }));
+        let remote = h.dir.join("remote/motd");
+        std::fs::write(&remote, b"hello\n").expect("write");
+        set_mtime(&remote, 1_600_000_000);
+        let local = h.edit_dir("n").join("motd");
+        h.files
+            .download_edit(remote.display().to_string(), local.clone());
+        let b = match h.next() {
+            Event::EditDownloaded {
+                baseline, verified, ..
+            } => {
+                assert!(
+                    matches!(
+                        verified,
+                        Verified::Size {
+                            checksum_unavailable: Some(_)
+                        }
+                    ),
+                    "{verified:?}"
+                );
+                baseline
+            }
+            other => panic!("expected EditDownloaded, got {other:?}"),
+        };
+        assert_eq!(b.sha256, sha256_hex(b"hello\n"));
+        std::fs::write(&local, b"bye!!\n").expect("write");
+        // Same size, same second: the re-read catches it.
+        std::fs::write(&remote, b"HELLO\n").expect("write");
+        set_mtime(&remote, 1_600_000_000);
+        h.files.upload_edit(local.clone(), b.clone());
+        let (id, kind, _) = h.edit_question();
+        assert_eq!(
+            kind,
+            EditQuestionKind::Changed {
+                size: 6,
+                mtime: Some(1_600_000_000),
+                sha256: Some(sha256_hex(b"HELLO\n")),
+            }
+        );
+        h.files.answer_edit(id, EditAnswer::Keep);
+        h.skipped();
+        // Unchanged: it goes through, and the new baseline carries the hash we sent.
+        std::fs::write(&remote, b"hello\n").expect("write");
+        set_mtime(&remote, 1_600_000_000);
+        h.files.upload_edit(local, b);
+        let (nb, _) = h.edit_up();
+        assert_eq!(nb.sha256, sha256_hex(b"bye!!\n"));
+        assert_eq!(std::fs::read(&remote).expect("read"), b"bye!!\n");
+    }
+
+    #[test]
+    fn scp_mode_refuses_edit_transfers() {
+        let Some(h) = scp_harness("edit-scp") else {
+            return;
+        };
+        std::fs::write(h.dir.join("remote/a.conf"), b"x").expect("write");
+        let local = h.local().join("a.conf");
+        h.files
+            .download_edit(format!("{}/a.conf", h.remote()), local.clone());
+        let m = h.failed();
+        assert!(m.contains("needs SFTP"), "{m}");
+        assert!(!local.exists());
+        std::fs::write(&local, b"y").expect("write");
+        let baseline = EditBaseline {
+            path: format!("{}/a.conf", h.remote()),
+            size: 1,
+            mtime: None,
+            sha256: sha256_hex(b"x"),
+            uid: None,
+            gid: None,
+            permissions: None,
+        };
+        h.files.upload_edit(local.clone(), baseline);
+        let m = h.failed();
+        assert!(m.contains("needs SFTP"), "{m}");
+        assert_eq!(h.remote_file("a.conf"), b"x");
+        assert_eq!(std::fs::read(&local).expect("read"), b"y");
+    }
+}

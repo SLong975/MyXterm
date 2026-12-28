@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+# Node
+node_modules/
+dist/
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+# Secrets / local
+.env
+.env.*
+*.pem
+*.key
+# Benchmarks raw output (results JSON is committed separately)
+benchmarks/tmp/
+
+packaging/winget/out/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Copied from the GitHub release by deploy builds only (scripts/website/news.py, fetch_update_metadata)
+/website/latest.json
+/website/latest.json.minisig

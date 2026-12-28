@@ -1,0 +1,407 @@
+//! About tab (DES-002 §9): program information and the developer credit. Zero network calls;
+//! links open in the system browser only on an explicit click.
+
+use crate::theme::{c, color, size};
+use gpui::{ClipboardItem, Context, FontWeight, Role, Window, div, img, prelude::*, px};
+use myxterm_l10n::tr;
+
+pub const NAME: &str = "MyXterm";
+pub const DEVELOPER: &str = "Pavel Stegnii"; // l10n: not-ui developer identity (docs/PROJECT_INFO.md), never translated
+pub const EMAIL: &str = "p.s.adramelech@gmail.com";
+pub const WEBSITE: &str = "https://myxterm.org";
+pub const REPOSITORY: &str = "https://github.com/adramelech/MyXterm";
+pub const LICENSE: &str = "Apache-2.0";
+/// The promise line of the About page.
+pub fn statement() -> &'static str {
+    tr!("Free and open source forever. No accounts. No telemetry.")
+}
+/// Desktop id: the Linux desktop file name, the Wayland app_id / X11 WM_CLASS and the macOS bundle id.
+pub const APP_ID: &str = "org.myxterm.MyXterm";
+
+/// The release workflow sets `MYXTERM_VERSION` from the tag (`v0.4.0` gives `0.4.0`, a branch build
+/// `0.0.0-dev+<commit>`) so the binary reports the same version as its package; other builds use the crate version.
+pub fn version() -> &'static str {
+    option_env!("MYXTERM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+pub fn commit() -> &'static str {
+    option_env!("MYXTERM_COMMIT").unwrap_or("dev")
+}
+
+/// What portable mode means for saved passwords (APP-101): shown in Settings › Security and on the Credentials page.
+pub fn portable_passwords() -> &'static str {
+    tr!(
+        "Saved passwords stay on this computer: they are kept in its system keychain, never in the portable folder. The encrypted vault file (coming) will make them portable."
+    )
+}
+
+/// "Installed" / "Microsoft Store" / "Portable" for the version info that "Copy version info" puts on the clipboard:
+/// English in every language (it goes into bug reports).
+pub fn install_kind() -> &'static str {
+    let l = myxterm_paths::layout();
+    match (l.is_portable(), l.read_only().is_some()) {
+        (false, _) if l.is_store_build() => "Microsoft Store", // l10n: not-ui clipboard text
+        (false, _) => "Installed",                             // l10n: not-ui clipboard text
+        (true, false) => "Portable",                           // l10n: not-ui clipboard text
+        (true, true) => "Portable (read-only)",                // l10n: not-ui clipboard text
+    }
+}
+
+/// The same as [`install_kind`], in the language shown, for the About and Settings pages.
+pub fn install_kind_label() -> &'static str {
+    let l = myxterm_paths::layout();
+    match (l.is_portable(), l.read_only().is_some()) {
+        (false, _) if l.is_store_build() => tr!(ctx = "install kind", "Microsoft Store"),
+        (false, _) => tr!(ctx = "install kind", "Installed"),
+        (true, false) => tr!(ctx = "install kind", "Portable"),
+        (true, true) => tr!(ctx = "install kind", "Portable (read-only)"),
+    }
+}
+
+/// The About page's Updates row: the Store build is updated by the Store (ADR-0012).
+pub fn updates_line() -> &'static str {
+    if myxterm_paths::is_store_build() {
+        myxterm_update::target::STORE_UPDATES
+    } else {
+        tr!("Arrive with the first public release: opt-in, signed, no tracking")
+    }
+}
+
+/// Where settings, sessions and logs are kept, for About and Settings › Security.
+pub fn data_location() -> String {
+    let l = myxterm_paths::layout();
+    l.portable_root().or(l.config_dir()).map_or_else(
+        || tr!("unavailable (no home folder)").into(),
+        |p| p.display().to_string(),
+    )
+}
+
+/// The colour of [`myxterm_paths::Layout::portable_note`] (macOS, BUG-071): a warning when a marker file was found
+/// and ignored (the user asked for portable mode), plain secondary text when it is only information.
+pub fn portable_note_color() -> u32 {
+    if myxterm_paths::layout().marker_ignored() {
+        color::WARN
+    } else {
+        color::TEXT_SECONDARY
+    }
+}
+
+/// The status bar PORTABLE plate's tooltip.
+pub fn portable_tooltip() -> String {
+    let l = myxterm_paths::layout();
+    let mut t = tr!(
+        "Portable mode: settings, sessions, logs and known hosts are kept in {location}. Nothing is written to this computer's profile. {passwords}",
+        location = data_location(),
+        passwords = portable_passwords()
+    );
+    if let Some(why) = l.read_only() {
+        t = format!("{why} {t}");
+    }
+    t
+}
+
+/// The GPU backend GPUI draws with on this OS, for version info. It was "Metal" everywhere, so Windows and Linux
+/// bug reports named the wrong renderer.
+const RENDERER: &str = if cfg!(target_os = "macos") {
+    "Metal, runtime shaders" // l10n: not-ui renderer name in the version info
+} else if cfg!(target_os = "windows") {
+    "Direct3D 11"
+} else {
+    "wgpu"
+};
+
+/// Exactly what "Copy version info" puts on the clipboard: no hostnames, usernames or locale.
+pub fn version_info() -> String {
+    format!(
+        // l10n: not-ui clipboard text for bug reports, English in every language
+        "{NAME} {} ({}, {})\nOS: {} {}\nArch: {}\nRenderer: GPUI ({RENDERER})\nEngine: alacritty_terminal 0.26 (interim, ADR-0002)",
+        version(),
+        commit(),
+        install_kind(),
+        std::env::consts::OS,
+        macos_version(),
+        std::env::consts::ARCH
+    )
+}
+
+fn macos_version() -> String {
+    std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .env_remove("BW_SESSION")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+pub struct AboutView {
+    copied: bool,
+    pub(crate) scroll: crate::page_scroll::PageScroll,
+}
+
+impl AboutView {
+    pub fn new() -> AboutView {
+        AboutView {
+            copied: false,
+            scroll: crate::page_scroll::PageScroll::new(),
+        }
+    }
+}
+
+/// One row of the details card: label column, value, hairline below (DES-007 page conventions).
+fn row(label: &'static str, value: impl IntoElement, last: bool) -> impl IntoElement {
+    div()
+        .min_h(px(40.0))
+        .px_4()
+        .py_2()
+        .flex()
+        .items_center()
+        .gap_4()
+        .when(!last, |d| d.border_b_1().border_color(c(color::SEPARATOR)))
+        .child(
+            div()
+                .w(px(120.0))
+                .flex_none()
+                .text_color(c(color::TEXT_TERTIARY))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
+
+fn link(id: &'static str, text: &'static str, url: &'static str) -> impl IntoElement {
+    crate::workspace::focusable_flat(div().id(id))
+        .px(px(4.0))
+        .mx(px(-4.0))
+        .rounded(px(size::R_SM))
+        .text_color(c(color::ACCENT))
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .on_click(move |_, _, cx| cx.open_url(url))
+        .child(text)
+}
+
+impl Render for AboutView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::workspace::{ButtonKind, Workspace};
+        let page = div()
+            .id("about-page")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(c(color::TERMINAL))
+            .flex()
+            .justify_center()
+            .items_start() // BUG-098: the page keeps its own height, so it scrolls
+            .text_size(px(size::UI_TEXT))
+            .text_color(c(color::TEXT))
+            .child(
+                div()
+                    .w(px(600.0))
+                    .max_w_full()
+                    .px_6()
+                    .pt(px(48.0))
+                    .pb_8()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    // Header: mark, name, tagline, version tag.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            // The app icon (APP-102) as drawn: it has its own rounded tile and shading, so no
+                            // background, corners or shadow here. Dark in every theme by design.
+                            .child(
+                                div()
+                                    .id("about-icon")
+                                    .role(Role::Image)
+                                    .aria_label(NAME)
+                                    .size(px(56.0))
+                                    .flex_none()
+                                    .child(img(crate::assets::APP_ICON).size_full()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(24.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(NAME),
+                                            )
+                                            .child(crate::workspace::plate(
+                                                format!("v{}", version()),
+                                                color::ACCENT,
+                                                false,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(c(color::TEXT_SECONDARY))
+                                            .child(tr!("Remote infrastructure workstation for macOS, Windows and Linux")),
+                                    ),
+                            ),
+                    )
+                    // The promise.
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .rounded(px(size::R_LG))
+                            .bg(crate::theme::tint(color::OK))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(c(color::OK))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(crate::assets::icon("check", 16.0, color::OK))
+                            .child(statement()),
+                    )
+                    // Details card.
+                    .child(
+                        div()
+                            .rounded(px(size::R_LG))
+                            .bg(c(color::SURFACE))
+                            .border_1()
+                            .border_color(c(color::BORDER))
+                            .shadow(crate::theme::elevation(1))
+                            .flex()
+                            .flex_col()
+                            .child(row(
+                                tr!(ctx = "about row", "Version"),
+                                div()
+                                    .font_family(crate::theme::MONO_FONT)
+                                    .child(format!("{} ({})", version(), commit())),
+                                false,
+                            ))
+                            .child(row(
+                                tr!(ctx = "about row", "Data"),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(install_kind_label())
+                                            .when(myxterm_paths::is_portable(), |d| {
+                                                d.child(crate::workspace::plate(
+                                                    "PORTABLE".into(),
+                                                    if myxterm_paths::layout().read_only().is_some() {
+                                                        color::WARN
+                                                    } else {
+                                                        color::LOCAL
+                                                    },
+                                                    false,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_size(px(size::UI_SECONDARY))
+                                            .text_color(c(color::TEXT_SECONDARY))
+                                            .child(data_location()),
+                                    )
+                                    .when_some(myxterm_paths::layout().read_only(), |d, why| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(size::UI_SECONDARY))
+                                                .text_color(c(color::WARN))
+                                                .child(why.to_string()),
+                                        )
+                                    })
+                                    .when_some(myxterm_paths::layout().portable_note(), |d, note| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(size::UI_SECONDARY))
+                                                .text_color(c(portable_note_color()))
+                                                .child(note.to_string()),
+                                        )
+                                    }),
+                                false,
+                            ))
+                            .child(row(
+                                tr!(ctx = "about row", "Updates"),
+                                div()
+                                    .text_color(c(color::TEXT_SECONDARY))
+                                    .child(updates_line()),
+                                false,
+                            ))
+                            .child(row(tr!(ctx = "about row", "Developed by"), div().font_weight(FontWeight::MEDIUM).child(DEVELOPER), false))
+                            .child(row(tr!(ctx = "about row", "Contact"), link("about-mail", EMAIL, "mailto:p.s.adramelech@gmail.com"), false))
+                            .child(row(tr!(ctx = "about row", "Website"), link("about-web", WEBSITE, WEBSITE), false))
+                            .child(row(tr!(ctx = "about row", "Source code"), link("about-repo", REPOSITORY, REPOSITORY), false))
+                            .child(row(tr!(ctx = "about row", "License"), div().child(LICENSE), true)),
+                    )
+                    // Actions.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Workspace::button_kind(
+                                    "copy-version",
+                                    if self.copied { "check" } else { "copy" },
+                                    gpui::SharedString::new_static(if self.copied {
+                                        tr!(button, ctx = "version info", "Copied")
+                                    } else {
+                                        tr!(button, "Copy version info")
+                                    }),
+                                    ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(version_info()));
+                                    this.copied = true;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Workspace::button_kind("about-issues", "status-error", gpui::SharedString::new_static(tr!(button, "Report an issue")), ButtonKind::Ghost)
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/adramelech/MyXterm/issues")),
+                            ),
+                    )
+                    // What "Copy version info" copied, shown once it has (R2 #17): a plain mono paragraph, no third
+                    // container treatment, and no repeat of the table above until it is asked for.
+                    .when(self.copied, |d| {
+                        d.child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(size::UI_SECONDARY))
+                                .text_color(c(color::TEXT_TERTIARY))
+                                .child(version_info()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(size::UI_SECONDARY))
+                            .text_color(c(color::TEXT_TERTIARY))
+                            .child(tr!("Security issues: SECURITY.md (private advisories). Third-party licences: THIRD_PARTY_LICENSES.md (JetBrains Mono, OFL-1.1; russh, Apache-2.0, modified copy in third_party/russh).")),
+                    ),
+            );
+        // BUG-110: the scroll position and the scrollbar.
+        self.scroll.wrap(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// APP-101: "Copy version info" says installed or portable, but never the data path (it can contain a user name).
+    #[test]
+    fn version_info_names_the_mode_but_not_the_data_path() {
+        let v = super::version_info();
+        assert!(v.contains("Installed") || v.contains("Portable"), "{v}");
+        assert!(!v.contains(&super::data_location()), "{v}");
+        assert!(super::portable_tooltip().contains(super::portable_passwords()));
+    }
+}

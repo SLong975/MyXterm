@@ -1,0 +1,31 @@
+[package]
+name = "myxterm-sync"
+version = "0.1.0"
+publish = false
+description = "End-to-end cross-device sync of MyXterm configuration through WebDAV or Baidu Netdisk"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+myxterm-paths = { path = "../paths" }
+myxterm-vault = { path = "../vault" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sha2 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+zeroize = "1.9"
+getrandom = "0.3"
+url = "2.5"
+# End-to-end encryption: Argon2id key derivation and XChaCha20-Poly1305 authenticated encryption. Both are already in
+# the desktop app's dependency graph; these are the same algorithm families SoloMD uses for its encrypted vault.
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+# TLS with the operating system's trust store and the aws-lc-rs provider used by the rest of MyXterm.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tempfile = "3"

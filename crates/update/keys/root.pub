@@ -1,0 +1,4 @@
+# MyXterm root public key (minisign). Signs only release-key rotation statements; the secret key is kept offline.
+# Fingerprint: 753A77D291127F54. Steps: docs/release/UPDATE_KEYS.md
+untrusted comment: minisign public key 753A77D291127F54
+RWRUfxKR0nc6dYhuQVbMfK7R5M9FpLbFs0N0gDX/T/eeWrjRSkjzY+Mp

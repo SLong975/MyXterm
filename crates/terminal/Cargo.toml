@@ -1,0 +1,30 @@
+[package]
+name = "myxterm-terminal"
+version = "0.1.0"
+publish = false
+description = "MyXterm terminal sessions: PTY process + VT engine behind a stable interface (interim engine: alacritty_terminal, ADR-0002)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# SIMD byte search for the OSC 7 fast path on the PTY hot path (already in the lockfile).
+memchr = "2"
+# Pinned (design review OSC8_OSC133_R1 S10): the PTY tap parses inside alacritty 0.26's pty_read (lease-only during read).
+alacritty_terminal = "=0.26.0"
+# Issue #360: whether the local shell this session started runs elevated (the ADMIN class). Its own crate: the only
+# unsafe is that token read.
+myxterm-elevation = { path = "../elevation" }
+# The PTY wrappers: on Unix the tap that lets the OSC 7 watcher see output before the parser, on Windows the one that
+# reads a child's last output before its exit is handled. Their own crate, the only unsafe forwarding.
+myxterm-pty-tap = { path = "../pty-tap" }
+
+[target.'cfg(unix)'.dependencies]
+# The open-file limit (BUG-045): safe getrlimit/setrlimit and errno values. Already in the graph (alacritty's PTY).
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+
+[dev-dependencies]
+myxterm-alloc-count = { path = "../alloc-count" }
+# tests/session_log_pty.rs: a real session log on a PTY session, wired as the app wires it (issue #341).
+myxterm-sessionlog = { path = "../sessionlog" }
+tempfile = "3"
